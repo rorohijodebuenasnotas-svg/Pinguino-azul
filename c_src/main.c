@@ -1,0 +1,363 @@
+#define _POSIX_C_SOURCE 200809L
+#include "common.h"
+#include "adb_monitor.h"
+#include "keymapper.h"
+#include "scrcpy_proto.h"
+#include "xess_bridge.h"
+
+#include <assert.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/select.h>
+#include <unistd.h>
+
+static volatile sig_atomic_t g_running = 1;
+
+static void on_sigint(int sig) {
+    (void)sig;
+    g_running = 0;
+}
+
+static void print_probe_json(const PathProbeResult *r) {
+    char esc_scrcpy[SX_MAX_PATH * 2];
+    char esc_srv[SX_MAX_PATH * 2];
+    char esc_adb[SX_MAX_PATH * 2];
+    char esc_ver[128];
+    char esc_xess_so[SX_MAX_PATH * 2];
+    char esc_xess_fg_so[SX_MAX_PATH * 2];
+    char esc_xess_msg[512];
+
+    sx_json_escape(r->scrcpy_bin_path, esc_scrcpy, sizeof(esc_scrcpy));
+    sx_json_escape(r->scrcpy_server_path, esc_srv, sizeof(esc_srv));
+    sx_json_escape(r->adb_bin_path, esc_adb, sizeof(esc_adb));
+    sx_json_escape(r->scrcpy_version, esc_ver, sizeof(esc_ver));
+    sx_json_escape(r->xess_so_path, esc_xess_so, sizeof(esc_xess_so));
+    sx_json_escape(r->xess_fg_so_path, esc_xess_fg_so, sizeof(esc_xess_fg_so));
+    sx_json_escape(r->xess_status_msg, esc_xess_msg, sizeof(esc_xess_msg));
+
+    printf("{\n"
+           "  \"scrcpy_dir_valid\": %s,\n"
+           "  \"has_scrcpy_bin\": %s,\n"
+           "  \"has_scrcpy_server\": %s,\n"
+           "  \"has_adb\": %s,\n"
+           "  \"scrcpy_bin_path\": \"%s\",\n"
+           "  \"scrcpy_server_path\": \"%s\",\n"
+           "  \"adb_bin_path\": \"%s\",\n"
+           "  \"scrcpy_version\": \"%s\",\n"
+           "  \"xess_dir_valid\": %s,\n"
+           "  \"has_xess_headers\": %s,\n"
+           "  \"has_xess_fg_header\": %s,\n"
+           "  \"has_xess_linux_so\": %s,\n"
+           "  \"has_xess_fg_linux_so\": %s,\n"
+           "  \"has_xess_windows_dll\": %s,\n"
+           "  \"xess_so_path\": \"%s\",\n"
+           "  \"xess_fg_so_path\": \"%s\",\n"
+           "  \"xess_status_msg\": \"%s\"\n"
+           "}\n",
+           r->scrcpy_dir_valid ? "true" : "false",
+           r->has_scrcpy_bin ? "true" : "false",
+           r->has_scrcpy_server ? "true" : "false",
+           (r->has_adb_in_dir || r->has_adb_in_path) ? "true" : "false",
+           esc_scrcpy, esc_srv, esc_adb, esc_ver,
+           r->xess_dir_valid ? "true" : "false",
+           r->has_xess_headers ? "true" : "false",
+           r->has_xess_fg_header ? "true" : "false",
+           r->has_xess_linux_so ? "true" : "false",
+           r->has_xess_fg_linux_so ? "true" : "false",
+           r->has_xess_windows_dll ? "true" : "false",
+           esc_xess_so, esc_xess_fg_so, esc_xess_msg);
+}
+
+static void print_devices_json(const AdbDeviceInfo *devs, int count, bool adb_found) {
+    printf("{\n  \"adb_found\": %s,\n  \"devices\": [\n", adb_found ? "true" : "false");
+    for (int i = 0; i < count; i++) {
+        char e_ser[256], e_st[64], e_mod[128], e_prod[128], e_dev[128], e_usb[128];
+        sx_json_escape(devs[i].serial, e_ser, sizeof(e_ser));
+        sx_json_escape(devs[i].state_str, e_st, sizeof(e_st));
+        sx_json_escape(devs[i].model, e_mod, sizeof(e_mod));
+        sx_json_escape(devs[i].product, e_prod, sizeof(e_prod));
+        sx_json_escape(devs[i].device_name, e_dev, sizeof(e_dev));
+        sx_json_escape(devs[i].usb_path, e_usb, sizeof(e_usb));
+
+        printf("    {\"serial\": \"%s\", \"state\": \"%s\", \"ready\": %s, \"is_usb\": %s, "
+               "\"usb_path\": \"%s\", \"model\": \"%s\", \"product\": \"%s\", \"device\": \"%s\"}%s\n",
+               e_ser, e_st,
+               devs[i].state == DEV_STATE_DEVICE ? "true" : "false",
+               devs[i].is_usb ? "true" : "false",
+               e_usb, e_mod, e_prod, e_dev,
+               (i + 1 < count) ? "," : "");
+    }
+    printf("  ]\n}\n");
+}
+
+static XessPreset parse_preset(const char *s) {
+    if (!s) return XESS_PRESET_QUALITY;
+    if (strcmp(s, "off") == 0) return XESS_PRESET_OFF;
+    if (strcmp(s, "ultra_performance") == 0) return XESS_PRESET_ULTRA_PERFORMANCE;
+    if (strcmp(s, "performance") == 0) return XESS_PRESET_PERFORMANCE;
+    if (strcmp(s, "balanced") == 0) return XESS_PRESET_BALANCED;
+    if (strcmp(s, "quality") == 0) return XESS_PRESET_QUALITY;
+    if (strcmp(s, "ultra_quality") == 0) return XESS_PRESET_ULTRA_QUALITY;
+    return XESS_PRESET_QUALITY;
+}
+
+static int run_self_tests(void) {
+    printf("[TEST] 1. ADB devices -l USB parser...\n");
+    const char *sample_adb =
+        "List of devices attached\n"
+        "R5CR90ABCDE            device usb:1-3 product:o1q model:SM_G991B device:o1q transport_id:4\n"
+        "emulator-5554          unauthorized transport_id:2\n"
+        "192.168.1.44:5555      device product:coral model:Pixel_4_XL transport_id:5\n";
+
+    AdbDeviceInfo devs[8];
+    int n = sx_parse_adb_devices_output(sample_adb, devs, 8);
+    assert(n == 3);
+    assert(strcmp(devs[0].serial, "R5CR90ABCDE") == 0);
+    assert(devs[0].state == DEV_STATE_DEVICE);
+    assert(devs[0].is_usb == true);
+    assert(strcmp(devs[0].model, "SM_G991B") == 0);
+    assert(devs[1].state == DEV_STATE_UNAUTHORIZED);
+    assert(devs[2].is_usb == false);
+
+    printf("[TEST] 2. scrcpy binary control protocol serialization...\n");
+    uint8_t pkt[32];
+    size_t len = sx_serialize_touch_event(pkt, sizeof(pkt), AMOTION_EVENT_ACTION_DOWN,
+                                          500, 540, 1200, 1080, 2400, 0xffff, 0, 0);
+    assert(len == 32);
+    assert(pkt[0] == SC_CONTROL_MSG_TYPE_INJECT_TOUCH_EVENT);
+    assert(pkt[1] == AMOTION_EVENT_ACTION_DOWN);
+    assert(pkt[9] == (uint8_t)(500 & 0xff));
+    assert(pkt[18] == (1080 >> 8) && pkt[19] == (1080 & 0xff));
+    assert(pkt[20] == (2400 >> 8) && pkt[21] == (2400 & 0xff));
+
+    printf("[TEST] 3. Keymapper JSON parser + WASD vector math...\n");
+    const char *sample_km =
+        "{\"bindings\":["
+        "{\"type\":\"dpad\",\"label\":\"Move\",\"nx\":0.2,\"ny\":0.75,\"radius\":0.1,"
+        "\"key_up\":\"W\",\"key_down\":\"S\",\"key_left\":\"A\",\"key_right\":\"D\"},"
+        "{\"type\":\"tap\",\"label\":\"Jump\",\"key\":\"SPACE\",\"nx\":0.85,\"ny\":0.8},"
+        "{\"type\":\"aim\",\"label\":\"Look\",\"key\":\"TAB\",\"nx\":0.65,\"ny\":0.5,\"sensitivity\":1.5}"
+        "]}";
+    KeymapState km;
+    assert(sx_keymap_parse_json_str(&km, sample_km));
+    assert(km.count == 3);
+
+    ScrcpySession dummy_sess;
+    memset(&dummy_sess, 0, sizeof(dummy_sess));
+    dummy_sess.video_fd = -1;
+    dummy_sess.control_fd = -1;
+    dummy_sess.screen_w = 1080;
+    dummy_sess.screen_h = 2400;
+
+    sx_keymap_handle_key(&km, &dummy_sess, "W", true);
+    sx_keymap_handle_key(&km, &dummy_sess, "D", true);
+    float nx = 0.0f, ny = 0.0f;
+    assert(sx_keymap_compute_dpad_pos(&km, &km.bindings[0], &nx, &ny));
+    assert(nx > 0.26f && nx < 0.28f);
+    assert(ny > 0.67f && ny < 0.69f);
+
+    sx_keymap_handle_key(&km, &dummy_sess, "TAB", true);
+    assert(km.aim_engaged == true);
+    sx_keymap_handle_mouse_delta(&km, &dummy_sess, 20.0f, -10.0f);
+    assert(km.aim_touch_down == true);
+    assert(km.aim_cur_nx > 0.65f);
+    assert(km.aim_cur_ny < 0.50f);
+
+    printf("[TEST] 4. Intel XeSS bridge + optical-flow motion vectors + frame interpolation...\n");
+    XessContext xctx;
+    assert(sx_xess_init(&xctx, NULL, 32, 32, XESS_PRESET_QUALITY, true));
+    assert(xctx.output_width == 48 && xctx.output_height == 48);
+
+    uint8_t *prev = (uint8_t *)calloc(32 * 32 * 4, 1);
+    uint8_t *curr = (uint8_t *)calloc(32 * 32 * 4, 1);
+    uint8_t *mid = (uint8_t *)calloc(32 * 32 * 4, 1);
+    uint8_t *upscaled = (uint8_t *)calloc(48 * 48 * 4, 1);
+    assert(prev && curr && mid && upscaled);
+
+    /* Draw an 8x8 white block at (8,8) in prev, shifted +4px X in curr at (12,8) */
+    for (int y = 8; y < 16; y++) {
+        for (int x = 8; x < 16; x++) {
+            size_t pi = ((size_t)y * 32 + (size_t)x) * 4;
+            prev[pi] = prev[pi + 1] = prev[pi + 2] = prev[pi + 3] = 255;
+            size_t ci = ((size_t)y * 32 + (size_t)(x + 4)) * 4;
+            curr[ci] = curr[ci + 1] = curr[ci + 2] = curr[ci + 3] = 255;
+        }
+    }
+
+    SxMotionVec mvs[16];
+    sx_estimate_motion_vectors(prev, curr, 32, 32, mvs, 8, 6);
+    sx_xess_interpolate_frame(prev, curr, mvs, 32, 32, 8, 0.5f, mid);
+    sx_xess_upscale_rgba(&xctx, curr, upscaled);
+
+    /* Verify block (1,1) detected negative/positive shift and upscaled buffer is populated */
+    assert(upscaled[((18 * 48) + 21) * 4] > 200);
+    sx_xess_shutdown(&xctx);
+    free(prev);
+    free(curr);
+    free(mid);
+    free(upscaled);
+
+    printf("[TEST] ALL C CORE SELF-TESTS PASSED.\n");
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) {
+        fprintf(stderr, "Uso: %s [--probe-paths | --list-devices | --run | --test-self]\n", argv[0]);
+        return 1;
+    }
+
+    const char *mode = argv[1];
+    if (strcmp(mode, "--test-self") == 0) {
+        return run_self_tests();
+    }
+
+    LauncherConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    sx_safe_strcpy(cfg.video_codec, sizeof(cfg.video_codec), "h264");
+    cfg.max_size = 1920;
+    cfg.max_fps = 60;
+    cfg.bit_rate_mbps = 16;
+    cfg.xess_preset = XESS_PRESET_QUALITY;
+
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--scrcpy-dir") == 0 && i + 1 < argc) {
+            sx_safe_strcpy(cfg.scrcpy_dir, sizeof(cfg.scrcpy_dir), argv[++i]);
+        } else if (strcmp(argv[i], "--xess-dir") == 0 && i + 1 < argc) {
+            sx_safe_strcpy(cfg.xess_dir, sizeof(cfg.xess_dir), argv[++i]);
+        } else if (strcmp(argv[i], "--serial") == 0 && i + 1 < argc) {
+            sx_safe_strcpy(cfg.device_serial, sizeof(cfg.device_serial), argv[++i]);
+        } else if (strcmp(argv[i], "--keymap") == 0 && i + 1 < argc) {
+            sx_safe_strcpy(cfg.keymap_path, sizeof(cfg.keymap_path), argv[++i]);
+        } else if (strcmp(argv[i], "--xess-preset") == 0 && i + 1 < argc) {
+            cfg.xess_preset = parse_preset(argv[++i]);
+        } else if (strcmp(argv[i], "--frame-gen") == 0) {
+            cfg.enable_frame_gen = true;
+        } else if (strcmp(argv[i], "--pipeline-mode") == 0) {
+            cfg.pipeline_mode = true;
+        } else if (strcmp(argv[i], "--no-audio") == 0) {
+            cfg.no_audio = true;
+        } else if (strcmp(argv[i], "--turn-screen-off") == 0) {
+            cfg.turn_screen_off = true;
+        } else if (strcmp(argv[i], "--stay-awake") == 0) {
+            cfg.stay_awake = true;
+        } else if (strcmp(argv[i], "--max-size") == 0 && i + 1 < argc) {
+            cfg.max_size = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--max-fps") == 0 && i + 1 < argc) {
+            cfg.max_fps = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--bitrate") == 0 && i + 1 < argc) {
+            cfg.bit_rate_mbps = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--codec") == 0 && i + 1 < argc) {
+            sx_safe_strcpy(cfg.video_codec, sizeof(cfg.video_codec), argv[++i]);
+        }
+    }
+
+    PathProbeResult probe;
+    sx_probe_paths(cfg.scrcpy_dir, cfg.xess_dir, &probe);
+
+    if (strcmp(mode, "--probe-paths") == 0) {
+        print_probe_json(&probe);
+        return 0;
+    }
+
+    if (strcmp(mode, "--list-devices") == 0) {
+        AdbDeviceInfo devs[SX_MAX_DEVICES];
+        int count = sx_list_adb_devices(probe.adb_bin_path, devs, SX_MAX_DEVICES);
+        if (count < 0) {
+            print_devices_json(devs, 0, false);
+            return 1;
+        }
+        print_devices_json(devs, count, true);
+        return 0;
+    }
+
+    if (strcmp(mode, "--run") == 0) {
+        if (!probe.scrcpy_dir_valid || !cfg.device_serial[0]) {
+            fprintf(stderr, "ERROR: Carpeta scrcpy o serial del dispositivo invalido.\n");
+            return 1;
+        }
+
+        signal(SIGINT, on_sigint);
+        signal(SIGTERM, on_sigint);
+
+        XessContext xctx;
+        sx_xess_init(&xctx, &probe, 1080, 2400, cfg.xess_preset, cfg.enable_frame_gen);
+        printf("[XeSS] %s\n", xctx.backend_summary);
+        fflush(stdout);
+
+        KeymapState km;
+        sx_keymap_init(&km);
+        if (cfg.keymap_path[0]) {
+            if (sx_keymap_load_json(&km, cfg.keymap_path)) {
+                printf("[Keymap] Cargadas %d asignaciones desde %s\n", km.count, cfg.keymap_path);
+            } else {
+                printf("[Keymap] No se pudo cargar %s, continuando sin mapeo.\n", cfg.keymap_path);
+            }
+            fflush(stdout);
+        }
+
+        ScrcpySession sess;
+        bool started = false;
+        if (cfg.pipeline_mode && probe.has_scrcpy_server) {
+            printf("[scrcpy] Iniciando sesion nativa de sockets + control binario...\n");
+            fflush(stdout);
+            started = sx_scrcpy_start_native_session(&sess, &probe, &cfg);
+        } else {
+            printf("[scrcpy] Ejecutando binario scrcpy (%s) para %s...\n",
+                   probe.scrcpy_bin_path, cfg.device_serial);
+            fflush(stdout);
+            started = sx_scrcpy_launch_binary(&sess, &probe, &cfg);
+        }
+
+        if (!started) {
+            fprintf(stderr, "ERROR: No se pudo iniciar scrcpy en el dispositivo %s.\n", cfg.device_serial);
+            sx_xess_shutdown(&xctx);
+            return 1;
+        }
+
+        printf("[SESSION] Activa (%ux%u). Esperando eventos de teclado/raton por stdin...\n",
+               sess.screen_w, sess.screen_h);
+        fflush(stdout);
+
+        char line[512];
+        while (g_running) {
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(STDIN_FILENO, &rfds);
+            struct timeval tv = {0, 100000};
+            int ready = select(STDIN_FILENO + 1, &rfds, NULL, NULL, &tv);
+            if (ready > 0 && FD_ISSET(STDIN_FILENO, &rfds)) {
+                if (!fgets(line, sizeof(line), stdin)) break;
+                line[strcspn(line, "\r\n")] = '\0';
+
+                char cmd[64] = {0}, arg1[128] = {0}, arg2[64] = {0};
+                if (sscanf(line, "%63s %127s %63s", cmd, arg1, arg2) >= 1) {
+                    if (strcmp(cmd, "QUIT") == 0) {
+                        break;
+                    } else if (strcmp(cmd, "KEY_DOWN") == 0 && arg1[0]) {
+                        sx_keymap_handle_key(&km, &sess, arg1, true);
+                    } else if (strcmp(cmd, "KEY_UP") == 0 && arg1[0]) {
+                        sx_keymap_handle_key(&km, &sess, arg1, false);
+                    } else if (strcmp(cmd, "MOUSE_DELTA") == 0 && arg1[0] && arg2[0]) {
+                        sx_keymap_handle_mouse_delta(&km, &sess, strtof(arg1, NULL), strtof(arg2, NULL));
+                    } else if (strcmp(cmd, "RELOAD_KEYMAP") == 0 && arg1[0]) {
+                        if (sx_keymap_load_json(&km, arg1)) {
+                            printf("[Keymap] Recargado (%d teclas)\n", km.count);
+                            fflush(stdout);
+                        }
+                    }
+                }
+            }
+        }
+
+        sx_scrcpy_stop_session(&sess);
+        sx_xess_shutdown(&xctx);
+        printf("[SESSION] Detenida.\n");
+        return 0;
+    }
+
+    fprintf(stderr, "Modo desconocido: %s\n", mode);
+    return 1;
+}

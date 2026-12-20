@@ -1,0 +1,6 @@
+{
+  "name": "Scrcpy XeSS Launcher",
+  "description": "Native C and Python Linux launcher for scrcpy with Intel XeSS SDK integration, USB debugging detection, and visual keymapping.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

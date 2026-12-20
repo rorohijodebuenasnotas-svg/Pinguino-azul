@@ -1,0 +1,46 @@
+{
+  "name": "Default Mobile FPS",
+  "orientation": "landscape",
+  "bindings": [
+    {
+      "type": "dpad",
+      "label": "Movimiento",
+      "nx": 0.18,
+      "ny": 0.72,
+      "radius": 0.11,
+      "key_up": "W",
+      "key_down": "S",
+      "key_left": "A",
+      "key_right": "D"
+    },
+    {
+      "type": "aim",
+      "label": "Camara",
+      "nx": 0.68,
+      "ny": 0.50,
+      "sensitivity": 1.4,
+      "key": "TAB"
+    },
+    {
+      "type": "tap",
+      "label": "Disparar",
+      "key": "F",
+      "nx": 0.86,
+      "ny": 0.74
+    },
+    {
+      "type": "tap",
+      "label": "Saltar",
+      "key": "SPACE",
+      "nx": 0.90,
+      "ny": 0.52
+    },
+    {
+      "type": "tap",
+      "label": "Recargar",
+      "key": "R",
+      "nx": 0.76,
+      "ny": 0.85
+    }
+  ]
+}

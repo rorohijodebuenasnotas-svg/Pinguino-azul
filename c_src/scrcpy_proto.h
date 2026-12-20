@@ -1,0 +1,62 @@
+#ifndef SCRCPY_XESS_PROTO_H
+#define SCRCPY_XESS_PROTO_H
+
+#include "common.h"
+#include <sys/types.h>
+
+#define SC_CONTROL_MSG_TYPE_INJECT_KEYCODE 0
+#define SC_CONTROL_MSG_TYPE_INJECT_TOUCH_EVENT 2
+#define SC_CONTROL_MSG_TYPE_BACK_OR_SCREEN_ON 4
+#define SC_CONTROL_MSG_TYPE_SET_SCREEN_POWER_MODE 10
+
+#define AMOTION_EVENT_ACTION_DOWN 0
+#define AMOTION_EVENT_ACTION_UP 1
+#define AMOTION_EVENT_ACTION_MOVE 2
+
+#define AKEY_EVENT_ACTION_DOWN 0
+#define AKEY_EVENT_ACTION_UP 1
+
+typedef struct {
+    int video_fd;
+    int control_fd;
+    pid_t server_pid;
+    pid_t scrcpy_pid;
+    uint16_t screen_w;
+    uint16_t screen_h;
+    char device_name[65];
+    uint32_t codec_id;
+    uint32_t scid;
+    int local_port;
+    bool active;
+    char adb_bin[SX_MAX_PATH];
+    char serial[128];
+} ScrcpySession;
+
+/* Exact big-endian scrcpy control message serializers */
+size_t sx_serialize_touch_event(uint8_t *buf, size_t buf_size,
+                                uint8_t action, uint64_t pointer_id,
+                                int32_t x, int32_t y,
+                                uint16_t screen_w, uint16_t screen_h,
+                                uint16_t pressure,
+                                uint32_t action_button, uint32_t buttons);
+
+size_t sx_serialize_keycode_event(uint8_t *buf, size_t buf_size,
+                                  uint8_t action, int32_t keycode,
+                                  uint32_t repeat, uint32_t metastate);
+
+bool sx_scrcpy_send_touch(ScrcpySession *sess, uint8_t action, uint64_t pointer_id,
+                          int32_t x, int32_t y, uint16_t pressure);
+
+bool sx_scrcpy_send_keycode(ScrcpySession *sess, uint8_t action, int32_t keycode);
+
+/* Start scrcpy-server directly via ADB push/forward + socket connect */
+bool sx_scrcpy_start_native_session(ScrcpySession *sess, const PathProbeResult *probe,
+                                    const LauncherConfig *cfg);
+
+/* Or launch the user's scrcpy binary directly */
+bool sx_scrcpy_launch_binary(ScrcpySession *sess, const PathProbeResult *probe,
+                             const LauncherConfig *cfg);
+
+void sx_scrcpy_stop_session(ScrcpySession *sess);
+
+#endif
