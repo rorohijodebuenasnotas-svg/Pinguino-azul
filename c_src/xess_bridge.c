@@ -1,6 +1,7 @@
 #include "xess_bridge.h"
 #include <dlfcn.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,13 +44,11 @@ bool sx_xess_init(XessContext *ctx, const PathProbeResult *probe,
     ctx->output_width = (int)lroundf((float)in_w * scale);
     ctx->output_height = (int)lroundf((float)in_h * scale);
 
-    /* Probe Vulkan runtime dynamically */
     ctx->libvulkan_handle = dlopen("libvulkan.so.1", RTLD_LAZY);
     if (ctx->libvulkan_handle) {
         ctx->vulkan_loaded = true;
     }
 
-    /* Load Intel XeSS SDK shared libraries if Linux .so binaries are present */
     if (probe && probe->has_xess_linux_so && probe->xess_so_path[0]) {
         ctx->libxess_handle = dlopen(probe->xess_so_path, RTLD_LAZY);
         if (ctx->libxess_handle) {
@@ -73,14 +72,21 @@ bool sx_xess_init(XessContext *ctx, const PathProbeResult *probe,
         snprintf(ctx->backend_summary, sizeof(ctx->backend_summary),
                  "Intel XeSS Vulkan SDK activo (%s)%s",
                  sx_xess_preset_name(preset),
-                 ctx->has_xess_fg_symbols ? " + XeSS-FG" : (enable_fg ? " + Optical-Flow FG (C)" : ""));
+                 ctx->has_xess_fg_symbols ? " + XeSS-FG" : (enable_fg ? " + Optical-Flow FG" : ""));
+    } else if (probe && probe->dg2.is_dg2) {
+        snprintf(ctx->backend_summary, sizeof(ctx->backend_summary),
+                 "Traductor XeSS->DG2 (%s, driver %s) %s%s",
+                 probe->dg2.pci_device_id[0] ? probe->dg2.pci_device_id : "Arc",
+                 probe->dg2.kernel_driver[0] ? probe->dg2.kernel_driver : "i915/xe",
+                 sx_xess_preset_name(preset),
+                 enable_fg ? " + Optical-Flow FG" : "");
     } else {
         snprintf(ctx->backend_summary, sizeof(ctx->backend_summary),
-                 "Pipeline C (%s)%s [Vulkan:%s, libxess.so:%s]",
+                 "Traductor XeSS en C (%s)%s [Vulkan:%s, DLL->Linux:%s]",
                  sx_xess_preset_name(preset),
                  enable_fg ? " + Optical-Flow FG" : "",
                  ctx->vulkan_loaded ? "si" : "no",
-                 ctx->xess_loaded ? "si" : "no");
+                 (probe && probe->xess_pe.valid_pe64) ? "PE64" : "C-CAS");
     }
 
     return true;
@@ -128,23 +134,22 @@ void sx_estimate_motion_vectors(const uint8_t *prev_rgba, const uint8_t *curr_rg
             int best_dx = 0;
             int best_dy = 0;
 
-            for (int dy = -search_radius; dy <= search_radius; dy++) {
+            for (int dy = -search_radius; dy <= search_radius; dy += 2) {
                 int sy = oy + dy;
                 if (sy < 0 || sy + block_size > height) continue;
-                for (int dx = -search_radius; dx <= search_radius; dx++) {
+                for (int dx = -search_radius; dx <= search_radius; dx += 2) {
                     int sx = ox + dx;
                     if (sx < 0 || sx + block_size > width) continue;
 
                     int sad = 0;
-                    for (int py = 0; py < block_size; py += 2) {
-                        for (int px = 0; px < block_size; px += 2) {
+                    for (int py = 0; py < block_size; py += 4) {
+                        for (int px = 0; px < block_size; px += 4) {
                             uint8_t c_val = luma_at(curr_rgba, width, ox + px, oy + py);
                             uint8_t p_val = luma_at(prev_rgba, width, sx + px, sy + py);
                             sad += abs((int)c_val - (int)p_val);
                         }
                     }
 
-                    /* Slight preference for zero motion to avoid noise drift on static HUD */
                     sad += (abs(dx) + abs(dy)) * 2;
                     if (sad < best_sad) {
                         best_sad = sad;
@@ -167,6 +172,63 @@ static inline uint8_t clamp_u8(int v) {
     return (uint8_t)v;
 }
 
+typedef struct {
+    const XessContext *ctx;
+    const uint8_t *in_rgba;
+    uint8_t *out_rgba;
+    int y_start;
+    int y_end;
+} UpscaleSliceJob;
+
+static void *upscale_slice_worker(void *arg) {
+    UpscaleSliceJob *job = (UpscaleSliceJob *)arg;
+    const XessContext *ctx = job->ctx;
+    int in_w = ctx->input_width;
+    int in_h = ctx->input_height;
+    int out_w = ctx->output_width;
+    int out_h = ctx->output_height;
+    float sharp = (ctx->preset == XESS_PRESET_OFF) ? 0.0f : 0.28f;
+
+    for (int y = job->y_start; y < job->y_end; y++) {
+        float src_y = ((float)y + 0.5f) * ((float)in_h / (float)out_h) - 0.5f;
+        int y0 = (int)floorf(src_y);
+        float fy = src_y - (float)y0;
+        if (y0 < 0) { y0 = 0; fy = 0.0f; }
+        int y1 = (y0 + 1 < in_h) ? (y0 + 1) : (in_h - 1);
+        int ym = (y0 > 0) ? (y0 - 1) : 0;
+
+        for (int x = 0; x < out_w; x++) {
+            float src_x = ((float)x + 0.5f) * ((float)in_w / (float)out_w) - 0.5f;
+            int x0 = (int)floorf(src_x);
+            float fx = src_x - (float)x0;
+            if (x0 < 0) { x0 = 0; fx = 0.0f; }
+            int x1 = (x0 + 1 < in_w) ? (x0 + 1) : (in_w - 1);
+            int xm = (x0 > 0) ? (x0 - 1) : 0;
+
+            const uint8_t *p00 = job->in_rgba + ((size_t)y0 * (size_t)in_w + (size_t)x0) * 4;
+            const uint8_t *p10 = job->in_rgba + ((size_t)y0 * (size_t)in_w + (size_t)x1) * 4;
+            const uint8_t *p01 = job->in_rgba + ((size_t)y1 * (size_t)in_w + (size_t)x0) * 4;
+            const uint8_t *p11 = job->in_rgba + ((size_t)y1 * (size_t)in_w + (size_t)x1) * 4;
+            const uint8_t *pup = job->in_rgba + ((size_t)ym * (size_t)in_w + (size_t)x0) * 4;
+            const uint8_t *plf = job->in_rgba + ((size_t)y0 * (size_t)in_w + (size_t)xm) * 4;
+
+            uint8_t *dst = job->out_rgba + ((size_t)y * (size_t)out_w + (size_t)x) * 4;
+            for (int c = 0; c < 3; c++) {
+                float top = (float)p00[c] * (1.0f - fx) + (float)p10[c] * fx;
+                float bot = (float)p01[c] * (1.0f - fx) + (float)p11[c] * fx;
+                float base = top * (1.0f - fy) + bot * fy;
+                if (sharp > 0.0f) {
+                    float nbr = 0.25f * ((float)pup[c] + (float)plf[c] + (float)p10[c] + (float)p01[c]);
+                    base += (base - nbr) * sharp;
+                }
+                dst[c] = clamp_u8((int)lroundf(base));
+            }
+            dst[3] = 255;
+        }
+    }
+    return NULL;
+}
+
 void sx_xess_upscale_rgba(const XessContext *ctx, const uint8_t *in_rgba,
                           uint8_t *out_rgba) {
     if (!ctx || !in_rgba || !out_rgba) return;
@@ -176,35 +238,31 @@ void sx_xess_upscale_rgba(const XessContext *ctx, const uint8_t *in_rgba,
     int out_h = ctx->output_height;
     if (in_w <= 0 || in_h <= 0 || out_w <= 0 || out_h <= 0) return;
 
-    for (int y = 0; y < out_h; y++) {
-        float src_y = ((float)y + 0.5f) * ((float)in_h / (float)out_h) - 0.5f;
-        int y0 = (int)floorf(src_y);
-        float fy = src_y - (float)y0;
-        if (y0 < 0) { y0 = 0; fy = 0.0f; }
-        int y1 = y0 + 1;
-        if (y1 >= in_h) y1 = in_h - 1;
+    if (out_w == in_w && out_h == in_h) {
+        memcpy(out_rgba, in_rgba, (size_t)in_w * (size_t)in_h * 4);
+        return;
+    }
 
-        for (int x = 0; x < out_w; x++) {
-            float src_x = ((float)x + 0.5f) * ((float)in_w / (float)out_w) - 0.5f;
-            int x0 = (int)floorf(src_x);
-            float fx = src_x - (float)x0;
-            if (x0 < 0) { x0 = 0; fx = 0.0f; }
-            int x1 = x0 + 1;
-            if (x1 >= in_w) x1 = in_w - 1;
+    int threads = (out_h >= 256) ? 4 : 1;
+    if (threads == 1) {
+        UpscaleSliceJob job = {ctx, in_rgba, out_rgba, 0, out_h};
+        upscale_slice_worker(&job);
+        return;
+    }
 
-            const uint8_t *p00 = in_rgba + ((size_t)y0 * (size_t)in_w + (size_t)x0) * 4;
-            const uint8_t *p10 = in_rgba + ((size_t)y0 * (size_t)in_w + (size_t)x1) * 4;
-            const uint8_t *p01 = in_rgba + ((size_t)y1 * (size_t)in_w + (size_t)x0) * 4;
-            const uint8_t *p11 = in_rgba + ((size_t)y1 * (size_t)in_w + (size_t)x1) * 4;
-
-            uint8_t *dst = out_rgba + ((size_t)y * (size_t)out_w + (size_t)x) * 4;
-            for (int c = 0; c < 4; c++) {
-                float top = (float)p00[c] * (1.0f - fx) + (float)p10[c] * fx;
-                float bot = (float)p01[c] * (1.0f - fx) + (float)p11[c] * fx;
-                float val = top * (1.0f - fy) + bot * fy;
-                dst[c] = clamp_u8((int)lroundf(val));
-            }
-        }
+    pthread_t tids[4];
+    UpscaleSliceJob jobs[4];
+    int step = out_h / threads;
+    for (int i = 0; i < threads; i++) {
+        jobs[i].ctx = ctx;
+        jobs[i].in_rgba = in_rgba;
+        jobs[i].out_rgba = out_rgba;
+        jobs[i].y_start = i * step;
+        jobs[i].y_end = (i == threads - 1) ? out_h : (i + 1) * step;
+        pthread_create(&tids[i], NULL, upscale_slice_worker, &jobs[i]);
+    }
+    for (int i = 0; i < threads; i++) {
+        pthread_join(tids[i], NULL);
     }
 }
 
@@ -244,10 +302,11 @@ void sx_xess_interpolate_frame(const uint8_t *prev_rgba, const uint8_t *curr_rgb
             const uint8_t *c = curr_rgba + ((size_t)cy * (size_t)width + (size_t)cx) * 4;
             uint8_t *dst = out_rgba + ((size_t)y * (size_t)width + (size_t)x) * 4;
 
-            for (int ch = 0; ch < 4; ch++) {
+            for (int ch = 0; ch < 3; ch++) {
                 float blended = (float)p[ch] * (1.0f - alpha) + (float)c[ch] * alpha;
                 dst[ch] = clamp_u8((int)lroundf(blended));
             }
+            dst[3] = 255;
         }
     }
 }

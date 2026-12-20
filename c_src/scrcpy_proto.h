@@ -19,6 +19,7 @@
 typedef struct {
     int video_fd;
     int control_fd;
+    int server_log_fd;
     pid_t server_pid;
     pid_t scrcpy_pid;
     uint16_t screen_w;
@@ -32,7 +33,6 @@ typedef struct {
     char serial[128];
 } ScrcpySession;
 
-/* Exact big-endian scrcpy control message serializers */
 size_t sx_serialize_touch_event(uint8_t *buf, size_t buf_size,
                                 uint8_t action, uint64_t pointer_id,
                                 int32_t x, int32_t y,
@@ -49,11 +49,13 @@ bool sx_scrcpy_send_touch(ScrcpySession *sess, uint8_t action, uint64_t pointer_
 
 bool sx_scrcpy_send_keycode(ScrcpySession *sess, uint8_t action, int32_t keycode);
 
-/* Start scrcpy-server directly via ADB push/forward + socket connect */
+/* Reads one scrcpy frame packet (12B header + payload) from video_fd */
+int sx_scrcpy_read_video_packet(ScrcpySession *sess, uint8_t *buf, size_t buf_cap,
+                                uint64_t *out_pts_flags);
+
 bool sx_scrcpy_start_native_session(ScrcpySession *sess, const PathProbeResult *probe,
                                     const LauncherConfig *cfg);
 
-/* Or launch the user's scrcpy binary directly */
 bool sx_scrcpy_launch_binary(ScrcpySession *sess, const PathProbeResult *probe,
                              const LauncherConfig *cfg);
 

@@ -8,9 +8,11 @@ TARGET := $(BUILD_DIR)/scrcpy_xess_core
 SRCS := \
 	c_src/common.c \
 	c_src/adb_monitor.c \
+	c_src/dg2_translator.c \
 	c_src/xess_bridge.c \
 	c_src/scrcpy_proto.c \
 	c_src/keymapper.c \
+	c_src/video_pipeline.c \
 	c_src/main.c
 
 OBJS := $(patsubst c_src/%.c,$(BUILD_DIR)/%.o,$(SRCS))

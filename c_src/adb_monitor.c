@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "adb_monitor.h"
+#include "dg2_translator.h"
 #include <ctype.h>
 #include <dirent.h>
 #include <stdio.h>
@@ -39,14 +40,22 @@ bool sx_find_in_path(const char *bin_name, char *out_path, size_t out_size) {
     return false;
 }
 
-static bool search_file_recursive(const char *dir_path, const char *target_name, char *out_path, size_t out_size, int depth) {
-    if (depth > 4 || !sx_dir_exists(dir_path)) return false;
+static bool should_skip_dir(const char *name) {
+    if (name[0] == '.') return true;
+    if (strcmp(name, "node_modules") == 0) return true;
+    if (strcmp(name, "__pycache__") == 0) return true;
+    return false;
+}
+
+static bool search_file_recursive(const char *dir_path, const char *target_name,
+                                  char *out_path, size_t out_size, int depth) {
+    if (depth > 3 || !sx_dir_exists(dir_path)) return false;
     DIR *d = opendir(dir_path);
     if (!d) return false;
 
     struct dirent *ent;
     while ((ent = readdir(d)) != NULL) {
-        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        if (should_skip_dir(ent->d_name)) continue;
         char full[SX_MAX_PATH];
         join_path(full, sizeof(full), dir_path, ent->d_name);
         if (strcmp(ent->d_name, target_name) == 0 && sx_file_exists(full)) {
@@ -65,6 +74,24 @@ static bool search_file_recursive(const char *dir_path, const char *target_name,
     return false;
 }
 
+void sx_parse_scrcpy_version_line(const char *line, char *out_ver, size_t out_size) {
+    if (!out_ver || out_size == 0) return;
+    out_ver[0] = '\0';
+    if (!line) return;
+
+    const char *p = line;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (strncmp(p, "scrcpy", 6) == 0 && isspace((unsigned char)p[6])) {
+        p += 6;
+        while (*p && isspace((unsigned char)*p)) p++;
+    }
+    size_t i = 0;
+    while (*p && !isspace((unsigned char)*p) && *p != '<' && i + 1 < out_size) {
+        out_ver[i++] = *p++;
+    }
+    out_ver[i] = '\0';
+}
+
 static void read_scrcpy_version(const char *scrcpy_bin, char *out_ver, size_t out_size) {
     out_ver[0] = '\0';
     if (!sx_is_executable(scrcpy_bin)) return;
@@ -74,18 +101,14 @@ static void read_scrcpy_version(const char *scrcpy_bin, char *out_ver, size_t ou
     if (!fp) return;
     char line[256];
     if (fgets(line, sizeof(line), fp)) {
-        line[strcspn(line, "\r\n")] = '\0';
-        if (strncmp(line, "scrcpy ", 7) == 0) {
-            sx_safe_strcpy(out_ver, out_size, line + 7);
-        } else {
-            sx_safe_strcpy(out_ver, out_size, line);
-        }
+        sx_parse_scrcpy_version_line(line, out_ver, out_size);
     }
     pclose(fp);
 }
 
 void sx_probe_paths(const char *scrcpy_dir, const char *xess_dir, PathProbeResult *out) {
     memset(out, 0, sizeof(*out));
+    sx_probe_dg2_driver(&out->dg2);
 
     /* Probe scrcpy directory */
     if (scrcpy_dir && sx_dir_exists(scrcpy_dir)) {
@@ -128,7 +151,7 @@ void sx_probe_paths(const char *scrcpy_dir, const char *xess_dir, PathProbeResul
     out->scrcpy_dir_valid = (out->has_scrcpy_bin || out->has_scrcpy_server) &&
                             (out->has_adb_in_dir || out->has_adb_in_path);
 
-    /* Probe unpacked Intel XeSS SDK directory */
+    /* Probe Intel XeSS SDK directory (if provided) and Intel DG2 kernel driver */
     if (xess_dir && sx_dir_exists(xess_dir)) {
         out->xess_dir_valid = true;
         char found[SX_MAX_PATH];
@@ -148,28 +171,36 @@ void sx_probe_paths(const char *scrcpy_dir, const char *xess_dir, PathProbeResul
             out->has_xess_fg_linux_so = true;
             sx_safe_strcpy(out->xess_fg_so_path, sizeof(out->xess_fg_so_path), found);
         }
-        if (search_file_recursive(xess_dir, "libxess.dll", found, sizeof(found), 0) ||
-            search_file_recursive(xess_dir, "libxess_fg.dll", found, sizeof(found), 0)) {
+        if (search_file_recursive(xess_dir, "libxess.dll", found, sizeof(found), 0)) {
             out->has_xess_windows_dll = true;
+            sx_safe_strcpy(out->xess_dll_path, sizeof(out->xess_dll_path), found);
+            sx_inspect_pe_dll(found, &out->xess_pe);
         }
+        if (search_file_recursive(xess_dir, "libxess_fg.dll", found, sizeof(found), 0)) {
+            out->has_xess_windows_dll = true;
+            sx_safe_strcpy(out->xess_fg_dll_path, sizeof(out->xess_fg_dll_path), found);
+        }
+    }
 
-        if (out->has_xess_linux_so && out->has_xess_fg_linux_so) {
-            sx_safe_strcpy(out->xess_status_msg, sizeof(out->xess_status_msg),
-                           "Intel XeSS SDK Linux nativo (.so SR + FG) listo para dlopen.");
-        } else if (out->has_xess_linux_so) {
-            sx_safe_strcpy(out->xess_status_msg, sizeof(out->xess_status_msg),
-                           "libxess.so detectado; FG usara estimacion de flujo optico en C.");
-        } else if (out->has_xess_windows_dll || out->has_xess_headers) {
-            sx_safe_strcpy(out->xess_status_msg, sizeof(out->xess_status_msg),
-                           "SDK detectado (headers/DLLs). Falta libxess.so nativo para Linux; se usara pipeline temporal/flujo optico C.");
-        } else {
-            out->xess_dir_valid = false;
-            sx_safe_strcpy(out->xess_status_msg, sizeof(out->xess_status_msg),
-                           "No se encontraron headers ni librerias de Intel XeSS en la carpeta.");
-        }
+    if (out->has_xess_linux_so) {
+        snprintf(out->xess_status_msg, sizeof(out->xess_status_msg),
+                 "libxess.so nativo listo%s.",
+                 out->dg2.is_dg2 ? " (GPU Intel DG2)" : "");
+    } else if (out->has_xess_windows_dll && out->xess_pe.valid_pe64) {
+        snprintf(out->xess_status_msg, sizeof(out->xess_status_msg),
+                 "Traductor XeSS DLL->Linux (%d exports PE64) + Driver %s (%s).",
+                 out->xess_pe.export_count,
+                 out->dg2.kernel_driver[0] ? out->dg2.kernel_driver : "Vulkan",
+                 out->dg2.is_dg2 ? "Intel DG2" : "Linux GPU");
+    } else if (out->dg2.is_dg2 || out->dg2.found_intel_drm) {
+        snprintf(out->xess_status_msg, sizeof(out->xess_status_msg),
+                 "Traductor nativo en C sobre driver kernel %s (%s) + Vulkan.",
+                 out->dg2.kernel_driver[0] ? out->dg2.kernel_driver : "i915/xe",
+                 out->dg2.is_dg2 ? "Intel Arc DG2" : (out->dg2.vulkan_device_name[0] ? out->dg2.vulkan_device_name : "Intel GPU"));
     } else {
-        sx_safe_strcpy(out->xess_status_msg, sizeof(out->xess_status_msg),
-                       "Carpeta Intel XeSS SDK no seleccionada.");
+        snprintf(out->xess_status_msg, sizeof(out->xess_status_msg),
+                 "Traductor XeSS en C activo (CAS + Flujo Optico%s).",
+                 out->dg2.vulkan_device_name[0] ? ", Vulkan disponible" : "");
     }
 }
 
@@ -209,8 +240,6 @@ int sx_parse_adb_devices_output(const char *output, AdbDeviceInfo *devices, int 
         sx_safe_strcpy(d->serial, sizeof(d->serial), serial);
         sx_safe_strcpy(d->state_str, sizeof(d->state_str), state);
         d->state = parse_state(state);
-
-        /* Heuristic: TCP/IP ADB serials contain ':' (ip:port) unless mDNS; USB tokens include "usb:" */
         d->is_usb = (strchr(serial, ':') == NULL);
 
         char *kv = strtok_r(NULL, " \t", &tok_save);

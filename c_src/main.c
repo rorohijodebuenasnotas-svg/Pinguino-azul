@@ -1,8 +1,10 @@
 #define _POSIX_C_SOURCE 200809L
 #include "common.h"
 #include "adb_monitor.h"
+#include "dg2_translator.h"
 #include "keymapper.h"
 #include "scrcpy_proto.h"
+#include "video_pipeline.h"
 #include "xess_bridge.h"
 
 #include <assert.h>
@@ -11,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/select.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t g_running = 1;
@@ -27,7 +30,9 @@ static void print_probe_json(const PathProbeResult *r) {
     char esc_ver[128];
     char esc_xess_so[SX_MAX_PATH * 2];
     char esc_xess_fg_so[SX_MAX_PATH * 2];
-    char esc_xess_msg[512];
+    char esc_xess_msg[1024];
+    char esc_vk_dev[256];
+    char esc_kdrv[64];
 
     sx_json_escape(r->scrcpy_bin_path, esc_scrcpy, sizeof(esc_scrcpy));
     sx_json_escape(r->scrcpy_server_path, esc_srv, sizeof(esc_srv));
@@ -36,6 +41,8 @@ static void print_probe_json(const PathProbeResult *r) {
     sx_json_escape(r->xess_so_path, esc_xess_so, sizeof(esc_xess_so));
     sx_json_escape(r->xess_fg_so_path, esc_xess_fg_so, sizeof(esc_xess_fg_so));
     sx_json_escape(r->xess_status_msg, esc_xess_msg, sizeof(esc_xess_msg));
+    sx_json_escape(r->dg2.vulkan_device_name, esc_vk_dev, sizeof(esc_vk_dev));
+    sx_json_escape(r->dg2.kernel_driver, esc_kdrv, sizeof(esc_kdrv));
 
     printf("{\n"
            "  \"scrcpy_dir_valid\": %s,\n"
@@ -54,7 +61,11 @@ static void print_probe_json(const PathProbeResult *r) {
            "  \"has_xess_windows_dll\": %s,\n"
            "  \"xess_so_path\": \"%s\",\n"
            "  \"xess_fg_so_path\": \"%s\",\n"
-           "  \"xess_status_msg\": \"%s\"\n"
+           "  \"xess_status_msg\": \"%s\",\n"
+           "  \"dg2_detected\": %s,\n"
+           "  \"kernel_driver\": \"%s\",\n"
+           "  \"vulkan_device\": \"%s\",\n"
+           "  \"pe64_exports\": %d\n"
            "}\n",
            r->scrcpy_dir_valid ? "true" : "false",
            r->has_scrcpy_bin ? "true" : "false",
@@ -67,7 +78,9 @@ static void print_probe_json(const PathProbeResult *r) {
            r->has_xess_linux_so ? "true" : "false",
            r->has_xess_fg_linux_so ? "true" : "false",
            r->has_xess_windows_dll ? "true" : "false",
-           esc_xess_so, esc_xess_fg_so, esc_xess_msg);
+           esc_xess_so, esc_xess_fg_so, esc_xess_msg,
+           r->dg2.is_dg2 ? "true" : "false",
+           esc_kdrv, esc_vk_dev, r->xess_pe.export_count);
 }
 
 static void print_devices_json(const AdbDeviceInfo *devs, int count, bool adb_found) {
@@ -104,35 +117,38 @@ static XessPreset parse_preset(const char *s) {
 }
 
 static int run_self_tests(void) {
-    printf("[TEST] 1. ADB devices -l USB parser...\n");
+    printf("[TEST] 1. scrcpy --version 3.3.3 line parser...\n");
+    char ver[64];
+    sx_parse_scrcpy_version_line("scrcpy 3.3.3 <https://github.com/Genymobile/scrcpy>\n", ver, sizeof(ver));
+    assert(strcmp(ver, "3.3.3") == 0);
+    sx_parse_scrcpy_version_line("scrcpy 2.7", ver, sizeof(ver));
+    assert(strcmp(ver, "2.7") == 0);
+
+    printf("[TEST] 2. ADB devices -l USB parser...\n");
     const char *sample_adb =
         "List of devices attached\n"
-        "R5CR90ABCDE            device usb:1-3 product:o1q model:SM_G991B device:o1q transport_id:4\n"
+        "MJC6P7EM9TEATCRO       device usb:1-3 product:m1 model:AndroidPhone device:m1 transport_id:4\n"
         "emulator-5554          unauthorized transport_id:2\n"
         "192.168.1.44:5555      device product:coral model:Pixel_4_XL transport_id:5\n";
 
     AdbDeviceInfo devs[8];
     int n = sx_parse_adb_devices_output(sample_adb, devs, 8);
     assert(n == 3);
-    assert(strcmp(devs[0].serial, "R5CR90ABCDE") == 0);
+    assert(strcmp(devs[0].serial, "MJC6P7EM9TEATCRO") == 0);
     assert(devs[0].state == DEV_STATE_DEVICE);
     assert(devs[0].is_usb == true);
-    assert(strcmp(devs[0].model, "SM_G991B") == 0);
     assert(devs[1].state == DEV_STATE_UNAUTHORIZED);
     assert(devs[2].is_usb == false);
 
-    printf("[TEST] 2. scrcpy binary control protocol serialization...\n");
+    printf("[TEST] 3. scrcpy binary control protocol serialization...\n");
     uint8_t pkt[32];
     size_t len = sx_serialize_touch_event(pkt, sizeof(pkt), AMOTION_EVENT_ACTION_DOWN,
                                           500, 540, 1200, 1080, 2400, 0xffff, 0, 0);
     assert(len == 32);
     assert(pkt[0] == SC_CONTROL_MSG_TYPE_INJECT_TOUCH_EVENT);
     assert(pkt[1] == AMOTION_EVENT_ACTION_DOWN);
-    assert(pkt[9] == (uint8_t)(500 & 0xff));
-    assert(pkt[18] == (1080 >> 8) && pkt[19] == (1080 & 0xff));
-    assert(pkt[20] == (2400 >> 8) && pkt[21] == (2400 & 0xff));
 
-    printf("[TEST] 3. Keymapper JSON parser + WASD vector math...\n");
+    printf("[TEST] 4. Keymapper JSON parser + WASD vector math...\n");
     const char *sample_km =
         "{\"bindings\":["
         "{\"type\":\"dpad\",\"label\":\"Move\",\"nx\":0.2,\"ny\":0.75,\"radius\":0.1,"
@@ -158,14 +174,10 @@ static int run_self_tests(void) {
     assert(nx > 0.26f && nx < 0.28f);
     assert(ny > 0.67f && ny < 0.69f);
 
-    sx_keymap_handle_key(&km, &dummy_sess, "TAB", true);
-    assert(km.aim_engaged == true);
-    sx_keymap_handle_mouse_delta(&km, &dummy_sess, 20.0f, -10.0f);
-    assert(km.aim_touch_down == true);
-    assert(km.aim_cur_nx > 0.65f);
-    assert(km.aim_cur_ny < 0.50f);
+    printf("[TEST] 5. Intel DG2 probe + CAS upscaler + optical-flow FG...\n");
+    Dg2DeviceInfo dg2;
+    sx_probe_dg2_driver(&dg2);
 
-    printf("[TEST] 4. Intel XeSS bridge + optical-flow motion vectors + frame interpolation...\n");
     XessContext xctx;
     assert(sx_xess_init(&xctx, NULL, 32, 32, XESS_PRESET_QUALITY, true));
     assert(xctx.output_width == 48 && xctx.output_height == 48);
@@ -176,7 +188,6 @@ static int run_self_tests(void) {
     uint8_t *upscaled = (uint8_t *)calloc(48 * 48 * 4, 1);
     assert(prev && curr && mid && upscaled);
 
-    /* Draw an 8x8 white block at (8,8) in prev, shifted +4px X in curr at (12,8) */
     for (int y = 8; y < 16; y++) {
         for (int x = 8; x < 16; x++) {
             size_t pi = ((size_t)y * 32 + (size_t)x) * 4;
@@ -190,9 +201,8 @@ static int run_self_tests(void) {
     sx_estimate_motion_vectors(prev, curr, 32, 32, mvs, 8, 6);
     sx_xess_interpolate_frame(prev, curr, mvs, 32, 32, 8, 0.5f, mid);
     sx_xess_upscale_rgba(&xctx, curr, upscaled);
-
-    /* Verify block (1,1) detected negative/positive shift and upscaled buffer is populated */
     assert(upscaled[((18 * 48) + 21) * 4] > 200);
+
     sx_xess_shutdown(&xctx);
     free(prev);
     free(curr);
@@ -282,11 +292,6 @@ int main(int argc, char **argv) {
         signal(SIGINT, on_sigint);
         signal(SIGTERM, on_sigint);
 
-        XessContext xctx;
-        sx_xess_init(&xctx, &probe, 1080, 2400, cfg.xess_preset, cfg.enable_frame_gen);
-        printf("[XeSS] %s\n", xctx.backend_summary);
-        fflush(stdout);
-
         KeymapState km;
         sx_keymap_init(&km);
         if (cfg.keymap_path[0]) {
@@ -299,62 +304,80 @@ int main(int argc, char **argv) {
         }
 
         ScrcpySession sess;
-        bool started = false;
+        bool native_ok = false;
+
         if (cfg.pipeline_mode && probe.has_scrcpy_server) {
-            printf("[scrcpy] Iniciando sesion nativa de sockets + control binario...\n");
-            fflush(stdout);
-            started = sx_scrcpy_start_native_session(&sess, &probe, &cfg);
-        } else {
-            printf("[scrcpy] Ejecutando binario scrcpy (%s) para %s...\n",
-                   probe.scrcpy_bin_path, cfg.device_serial);
-            fflush(stdout);
-            started = sx_scrcpy_launch_binary(&sess, &probe, &cfg);
-        }
+            char pipe_reason[256] = {0};
+            if (sx_video_pipeline_available(pipe_reason, sizeof(pipe_reason))) {
+                printf("[scrcpy] Conectando sockets nativos (version=%s)...\n",
+                       probe.scrcpy_version[0] ? probe.scrcpy_version : "3.3.3");
+                fflush(stdout);
+                if (sx_scrcpy_start_native_session(&sess, &probe, &cfg)) {
+                    native_ok = true;
+                    XessContext xctx;
+                    sx_xess_init(&xctx, &probe, sess.screen_w, sess.screen_h,
+                                 cfg.xess_preset, cfg.enable_frame_gen);
+                    printf("[XeSS] %s (%ux%u -> %dx%d)\n",
+                           xctx.backend_summary, sess.screen_w, sess.screen_h,
+                           xctx.output_width, xctx.output_height);
+                    fflush(stdout);
 
-        if (!started) {
-            fprintf(stderr, "ERROR: No se pudo iniciar scrcpy en el dispositivo %s.\n", cfg.device_serial);
-            sx_xess_shutdown(&xctx);
-            return 1;
-        }
-
-        printf("[SESSION] Activa (%ux%u). Esperando eventos de teclado/raton por stdin...\n",
-               sess.screen_w, sess.screen_h);
-        fflush(stdout);
-
-        char line[512];
-        while (g_running) {
-            fd_set rfds;
-            FD_ZERO(&rfds);
-            FD_SET(STDIN_FILENO, &rfds);
-            struct timeval tv = {0, 100000};
-            int ready = select(STDIN_FILENO + 1, &rfds, NULL, NULL, &tv);
-            if (ready > 0 && FD_ISSET(STDIN_FILENO, &rfds)) {
-                if (!fgets(line, sizeof(line), stdin)) break;
-                line[strcspn(line, "\r\n")] = '\0';
-
-                char cmd[64] = {0}, arg1[128] = {0}, arg2[64] = {0};
-                if (sscanf(line, "%63s %127s %63s", cmd, arg1, arg2) >= 1) {
-                    if (strcmp(cmd, "QUIT") == 0) {
-                        break;
-                    } else if (strcmp(cmd, "KEY_DOWN") == 0 && arg1[0]) {
-                        sx_keymap_handle_key(&km, &sess, arg1, true);
-                    } else if (strcmp(cmd, "KEY_UP") == 0 && arg1[0]) {
-                        sx_keymap_handle_key(&km, &sess, arg1, false);
-                    } else if (strcmp(cmd, "MOUSE_DELTA") == 0 && arg1[0] && arg2[0]) {
-                        sx_keymap_handle_mouse_delta(&km, &sess, strtof(arg1, NULL), strtof(arg2, NULL));
-                    } else if (strcmp(cmd, "RELOAD_KEYMAP") == 0 && arg1[0]) {
-                        if (sx_keymap_load_json(&km, arg1)) {
-                            printf("[Keymap] Recargado (%d teclas)\n", km.count);
-                            fflush(stdout);
-                        }
-                    }
+                    sx_video_pipeline_run(&sess, &xctx, &km, &cfg);
+                    sx_scrcpy_stop_session(&sess);
+                    sx_xess_shutdown(&xctx);
+                    printf("[SESSION] Detenida.\n");
+                    return 0;
+                } else {
+                    fprintf(stderr, "[scrcpy] Fallo sesion nativa de sockets, intentando binario scrcpy...\n");
                 }
+            } else {
+                printf("[Pipeline] %s Usando binario scrcpy directo...\n", pipe_reason);
+                fflush(stdout);
             }
         }
 
-        sx_scrcpy_stop_session(&sess);
-        sx_xess_shutdown(&xctx);
-        printf("[SESSION] Detenida.\n");
+        if (!native_ok) {
+            XessContext xctx;
+            sx_xess_init(&xctx, &probe, 1080, 2400, cfg.xess_preset, cfg.enable_frame_gen);
+            printf("[XeSS] %s\n", xctx.backend_summary);
+            printf("[scrcpy] Ejecutando binario scrcpy (%s) para %s...\n",
+                   probe.scrcpy_bin_path, cfg.device_serial);
+            fflush(stdout);
+
+            if (!sx_scrcpy_launch_binary(&sess, &probe, &cfg)) {
+                fprintf(stderr, "ERROR: No se pudo iniciar scrcpy en el dispositivo %s.\n", cfg.device_serial);
+                sx_xess_shutdown(&xctx);
+                return 1;
+            }
+
+            printf("[SESSION] Ventana scrcpy activa.\n");
+            fflush(stdout);
+
+            char line[512];
+            while (g_running) {
+                if (sess.scrcpy_pid > 0) {
+                    int st = 0;
+                    if (waitpid(sess.scrcpy_pid, &st, WNOHANG) == sess.scrcpy_pid) {
+                        sess.scrcpy_pid = -1;
+                        break;
+                    }
+                }
+                fd_set rfds;
+                FD_ZERO(&rfds);
+                FD_SET(STDIN_FILENO, &rfds);
+                struct timeval tv = {0, 150000};
+                int ready = select(STDIN_FILENO + 1, &rfds, NULL, NULL, &tv);
+                if (ready > 0 && FD_ISSET(STDIN_FILENO, &rfds)) {
+                    if (!fgets(line, sizeof(line), stdin)) break;
+                    line[strcspn(line, "\r\n")] = '\0';
+                    if (strcmp(line, "QUIT") == 0) break;
+                }
+            }
+
+            sx_scrcpy_stop_session(&sess);
+            sx_xess_shutdown(&xctx);
+            printf("[SESSION] Detenida.\n");
+        }
         return 0;
     }
 

@@ -370,12 +370,12 @@ class ScrcpyXessLauncher:
                 self.lbl_scrcpy_status.configure(text="Falta scrcpy/adb valido", fg=DANGER)
 
             msg = data.get("xess_status_msg", "")
-            if data.get("has_xess_linux_so"):
+            if data.get("has_xess_linux_so") or data.get("dg2_detected"):
                 self.lbl_xess_status.configure(text=msg, fg=SUCCESS)
-            elif data.get("xess_dir_valid"):
+            elif data.get("has_xess_windows_dll") or data.get("xess_dir_valid"):
                 self.lbl_xess_status.configure(text=msg, fg=WARN)
             else:
-                self.lbl_xess_status.configure(text=msg, fg=MUTED)
+                self.lbl_xess_status.configure(text=msg, fg=SUCCESS if data.get("vulkan_device") else MUTED)
 
             self._update_start_button_state()
         except Exception as exc:

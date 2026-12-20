@@ -38,6 +38,24 @@ typedef struct {
 } AdbDeviceInfo;
 
 typedef struct {
+    bool found_intel_drm;
+    bool is_dg2;
+    char kernel_driver[32];
+    char pci_device_id[16];
+    char vulkan_device_name[128];
+    bool vulkan_intel;
+} Dg2DeviceInfo;
+
+typedef struct {
+    bool valid_pe64;
+    int export_count;
+    bool has_xess_vk_create;
+    bool has_xess_d3d12_create;
+    bool has_xess_fg_create;
+    char machine_str[32];
+} PeDllInfo;
+
+typedef struct {
     bool scrcpy_dir_valid;
     bool has_scrcpy_bin;
     bool has_scrcpy_server;
@@ -56,7 +74,12 @@ typedef struct {
     bool has_xess_windows_dll;
     char xess_so_path[SX_MAX_PATH];
     char xess_fg_so_path[SX_MAX_PATH];
-    char xess_status_msg[256];
+    char xess_dll_path[SX_MAX_PATH];
+    char xess_fg_dll_path[SX_MAX_PATH];
+    char xess_status_msg[384];
+
+    Dg2DeviceInfo dg2;
+    PeDllInfo xess_pe;
 } PathProbeResult;
 
 typedef struct {
@@ -70,7 +93,7 @@ typedef struct {
     int bit_rate_mbps;
     XessPreset xess_preset;
     bool enable_frame_gen;
-    bool pipeline_mode; /* false = launch scrcpy binary, true = native socket + XeSS/keymapper */
+    bool pipeline_mode;
     bool no_audio;
     bool turn_screen_off;
     bool stay_awake;

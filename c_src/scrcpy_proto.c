@@ -2,6 +2,7 @@
 #include "scrcpy_proto.h"
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <signal.h>
 #include <stdio.h>
@@ -32,6 +33,10 @@ static void write_be64(uint8_t *p, uint64_t v) {
 static uint32_t read_be32(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
            ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static uint64_t read_be64(const uint8_t *p) {
+    return ((uint64_t)read_be32(p) << 32) | (uint64_t)read_be32(p + 4);
 }
 
 size_t sx_serialize_touch_event(uint8_t *buf, size_t buf_size,
@@ -110,34 +115,78 @@ bool sx_scrcpy_send_keycode(ScrcpySession *sess, uint8_t action, int32_t keycode
     return len == 14 && send_all(sess->control_fd, pkt, len);
 }
 
-static int run_adb_cmd(const char *adb_bin, const char *serial, const char *args) {
-    char cmd[SX_MAX_PATH * 2];
-    if (serial && serial[0]) {
-        snprintf(cmd, sizeof(cmd), "\"%s\" -s \"%s\" %s >/dev/null 2>&1", adb_bin, serial, args);
-    } else {
-        snprintf(cmd, sizeof(cmd), "\"%s\" %s >/dev/null 2>&1", adb_bin, args);
-    }
-    return system(cmd);
+int sx_scrcpy_read_video_packet(ScrcpySession *sess, uint8_t *buf, size_t buf_cap,
+                                uint64_t *out_pts_flags) {
+    if (!sess || sess->video_fd < 0 || !buf) return -1;
+    uint8_t meta[12];
+    if (!recv_exact(sess->video_fd, meta, 12)) return -1;
+    if (out_pts_flags) *out_pts_flags = read_be64(meta);
+    uint32_t pkt_size = read_be32(meta + 8);
+    if (pkt_size == 0 || pkt_size > buf_cap) return -1;
+    if (!recv_exact(sess->video_fd, buf, pkt_size)) return -1;
+    return (int)pkt_size;
 }
 
-static int connect_local_port(int port) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
+static int run_adb_cmd_logged(const char *adb_bin, const char *serial, const char *args, bool log_err) {
+    char cmd[SX_MAX_PATH * 2];
+    if (serial && serial[0]) {
+        snprintf(cmd, sizeof(cmd), "\"%s\" -s \"%s\" %s 2>&1", adb_bin, serial, args);
+    } else {
+        snprintf(cmd, sizeof(cmd), "\"%s\" %s 2>&1", adb_bin, args);
+    }
+    FILE *fp = popen(cmd, "r");
+    if (!fp) return -1;
+    char out[1024] = {0};
+    size_t n = fread(out, 1, sizeof(out) - 1, fp);
+    out[n] = '\0';
+    int rc = pclose(fp);
+    if (rc != 0 && log_err) {
+        fprintf(stderr, "[adb error] (%s): %s\n", args, out);
+    }
+    return rc;
+}
 
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons((uint16_t)port);
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+static void drain_server_logs(int log_fd) {
+    if (log_fd < 0) return;
+    char buf[1024];
+    ssize_t n;
+    while ((n = read(log_fd, buf, sizeof(buf) - 1)) > 0) {
+        buf[n] = '\0';
+        fprintf(stderr, "[scrcpy-server] %s", buf);
+    }
+}
 
-    for (int attempt = 0; attempt < 25; attempt++) {
+static int connect_local_port_with_server(int port, ScrcpySession *sess) {
+    for (int attempt = 0; attempt < 35; attempt++) {
+        drain_server_logs(sess->server_log_fd);
+        if (sess->server_pid > 0) {
+            int st = 0;
+            pid_t exited = waitpid(sess->server_pid, &st, WNOHANG);
+            if (exited == sess->server_pid) {
+                drain_server_logs(sess->server_log_fd);
+                fprintf(stderr, "[scrcpy-server] Proceso termino prematuramente (status=%d).\n", st);
+                sess->server_pid = -1;
+                return -1;
+            }
+        }
+
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) return -1;
+
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons((uint16_t)port);
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
         if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
             return fd;
         }
+        close(fd);
         struct timespec ts = {0, 100 * 1000 * 1000};
         nanosleep(&ts, NULL);
     }
-    close(fd);
+    drain_server_logs(sess->server_log_fd);
     return -1;
 }
 
@@ -146,72 +195,99 @@ bool sx_scrcpy_start_native_session(ScrcpySession *sess, const PathProbeResult *
     memset(sess, 0, sizeof(*sess));
     sess->video_fd = -1;
     sess->control_fd = -1;
+    sess->server_log_fd = -1;
     sess->server_pid = -1;
     sess->scrcpy_pid = -1;
 
     if (!probe || !probe->has_scrcpy_server || !probe->adb_bin_path[0] || !cfg->device_serial[0]) {
+        fprintf(stderr, "[scrcpy] Faltan scrcpy-server, adb o serial del dispositivo.\n");
         return false;
     }
 
     sx_safe_strcpy(sess->adb_bin, sizeof(sess->adb_bin), probe->adb_bin_path);
     sx_safe_strcpy(sess->serial, sizeof(sess->serial), cfg->device_serial);
     sess->scid = (uint32_t)(time(NULL) & 0x7fffffff);
-    sess->local_port = 27183;
+    sess->local_port = 27183 + (int)(sess->scid % 400);
 
     /* 1. Push scrcpy-server */
     char push_args[SX_MAX_PATH + 64];
     snprintf(push_args, sizeof(push_args), "push \"%s\" /data/local/tmp/scrcpy-server.jar",
              probe->scrcpy_server_path);
-    if (run_adb_cmd(sess->adb_bin, sess->serial, push_args) != 0) {
+    if (run_adb_cmd_logged(sess->adb_bin, sess->serial, push_args, true) != 0) {
         return false;
     }
 
     /* 2. Forward local TCP port to scrcpy abstract socket */
+    char rm_args[64];
+    snprintf(rm_args, sizeof(rm_args), "forward --remove tcp:%d", sess->local_port);
+    run_adb_cmd_logged(sess->adb_bin, sess->serial, rm_args, false);
+
     char fwd_args[128];
     snprintf(fwd_args, sizeof(fwd_args), "forward tcp:%d localabstract:scrcpy_%08x",
              sess->local_port, sess->scid);
-    if (run_adb_cmd(sess->adb_bin, sess->serial, fwd_args) != 0) {
+    if (run_adb_cmd_logged(sess->adb_bin, sess->serial, fwd_args, true) != 0) {
         return false;
     }
 
-    /* 3. Launch scrcpy-server via adb shell app_process */
-    const char *ver = probe->scrcpy_version[0] ? probe->scrcpy_version : "2.7";
-    char server_cmd[512];
+    /* 3. Launch scrcpy-server via adb shell app_process (audio=false avoids 3rd socket deadlock) */
+    const char *ver = probe->scrcpy_version[0] ? probe->scrcpy_version : "3.3.3";
+    char server_cmd[640];
     snprintf(server_cmd, sizeof(server_cmd),
              "CLASSPATH=/data/local/tmp/scrcpy-server.jar app_process / com.genymobile.scrcpy.Server %s "
-             "scid=%08x log_level=info video=true audio=%s control=true "
-             "tunnel_forward=true max_size=%d max_fps=%d video_bit_rate=%d video_codec=%s",
+             "scid=%08x log_level=info video=true audio=false control=true "
+             "tunnel_forward=true max_size=%d max_fps=%d video_bit_rate=%d video_codec=%s%s",
              ver,
              sess->scid,
-             cfg->no_audio ? "false" : "true",
              cfg->max_size > 0 ? cfg->max_size : 1920,
              cfg->max_fps > 0 ? cfg->max_fps : 60,
              (cfg->bit_rate_mbps > 0 ? cfg->bit_rate_mbps : 16) * 1000000,
-             cfg->video_codec[0] ? cfg->video_codec : "h264");
+             cfg->video_codec[0] ? cfg->video_codec : "h264",
+             cfg->stay_awake ? " stay_awake=true" : "");
+
+    int log_pipe[2] = {-1, -1};
+    if (pipe(log_pipe) != 0) {
+        log_pipe[0] = log_pipe[1] = -1;
+    }
 
     pid_t pid = fork();
     if (pid < 0) return false;
     if (pid == 0) {
+        if (log_pipe[1] >= 0) {
+            dup2(log_pipe[1], STDOUT_FILENO);
+            dup2(log_pipe[1], STDERR_FILENO);
+            close(log_pipe[0]);
+            close(log_pipe[1]);
+        }
         execl(sess->adb_bin, sess->adb_bin, "-s", sess->serial, "shell", server_cmd, (char *)NULL);
         _exit(127);
     }
     sess->server_pid = pid;
+    if (log_pipe[0] >= 0) {
+        close(log_pipe[1]);
+        int flags = fcntl(log_pipe[0], F_GETFL, 0);
+        fcntl(log_pipe[0], F_SETFL, flags | O_NONBLOCK);
+        sess->server_log_fd = log_pipe[0];
+    }
 
-    /* 4. Connect video & control sockets */
-    sess->video_fd = connect_local_port(sess->local_port);
+    /* 4. Connect video socket and read dummy byte before opening control socket */
+    sess->video_fd = connect_local_port_with_server(sess->local_port, sess);
     if (sess->video_fd < 0) {
+        fprintf(stderr, "[scrcpy] Timeout conectando socket de video en puerto %d.\n", sess->local_port);
         sx_scrcpy_stop_session(sess);
         return false;
     }
 
     uint8_t dummy = 0;
     if (!recv_exact(sess->video_fd, &dummy, 1)) {
+        drain_server_logs(sess->server_log_fd);
+        fprintf(stderr, "[scrcpy] Socket de video cerrado antes del handshake (version=%s).\n", ver);
         sx_scrcpy_stop_session(sess);
         return false;
     }
 
-    sess->control_fd = connect_local_port(sess->local_port);
+    sess->control_fd = connect_local_port_with_server(sess->local_port, sess);
     if (sess->control_fd < 0) {
+        fprintf(stderr, "[scrcpy] No se pudo conectar socket de control.\n");
         sx_scrcpy_stop_session(sess);
         return false;
     }
@@ -219,6 +295,8 @@ bool sx_scrcpy_start_native_session(ScrcpySession *sess, const PathProbeResult *
     /* 5. Read 64B device name + 4B codec + 4B width + 4B height */
     uint8_t hdr[76];
     if (!recv_exact(sess->video_fd, hdr, sizeof(hdr))) {
+        drain_server_logs(sess->server_log_fd);
+        fprintf(stderr, "[scrcpy] Error leyendo metadata de dispositivo/resolucion.\n");
         sx_scrcpy_stop_session(sess);
         return false;
     }
@@ -231,6 +309,7 @@ bool sx_scrcpy_start_native_session(ScrcpySession *sess, const PathProbeResult *
     if (sess->screen_w == 0) sess->screen_w = 1080;
     if (sess->screen_h == 0) sess->screen_h = 2400;
     sess->active = true;
+    drain_server_logs(sess->server_log_fd);
     return true;
 }
 
@@ -239,6 +318,7 @@ bool sx_scrcpy_launch_binary(ScrcpySession *sess, const PathProbeResult *probe,
     memset(sess, 0, sizeof(*sess));
     sess->video_fd = -1;
     sess->control_fd = -1;
+    sess->server_log_fd = -1;
     sess->server_pid = -1;
     sess->scrcpy_pid = -1;
 
@@ -301,6 +381,10 @@ void sx_scrcpy_stop_session(ScrcpySession *sess) {
         close(sess->control_fd);
         sess->control_fd = -1;
     }
+    if (sess->server_log_fd >= 0) {
+        close(sess->server_log_fd);
+        sess->server_log_fd = -1;
+    }
     if (sess->server_pid > 0) {
         kill(sess->server_pid, SIGTERM);
         waitpid(sess->server_pid, NULL, 0);
@@ -314,7 +398,7 @@ void sx_scrcpy_stop_session(ScrcpySession *sess) {
     if (sess->adb_bin[0] && sess->local_port > 0) {
         char rm_cmd[128];
         snprintf(rm_cmd, sizeof(rm_cmd), "forward --remove tcp:%d", sess->local_port);
-        run_adb_cmd(sess->adb_bin, sess->serial, rm_cmd);
+        run_adb_cmd_logged(sess->adb_bin, sess->serial, rm_cmd, false);
     }
     sess->active = false;
 }
