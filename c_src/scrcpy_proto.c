@@ -156,6 +156,45 @@ static void drain_server_logs(int log_fd) {
     }
 }
 
+static int connect_video_wait_dummy(int port, ScrcpySession *sess) {
+    for (int attempt = 0; attempt < 60; attempt++) {
+        drain_server_logs(sess->server_log_fd);
+        if (sess->server_pid > 0) {
+            int st = 0;
+            pid_t exited = waitpid(sess->server_pid, &st, WNOHANG);
+            if (exited == sess->server_pid) {
+                drain_server_logs(sess->server_log_fd);
+                fprintf(stderr, "[scrcpy-server] Proceso termino prematuramente (status=%d).\n", st);
+                sess->server_pid = -1;
+                return -1;
+            }
+        }
+
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) return -1;
+
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons((uint16_t)port);
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+        if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+            uint8_t dummy = 0;
+            ssize_t n = recv(fd, &dummy, 1, 0);
+            if (n == 1) {
+                return fd;
+            }
+            /* adb forward closes immediately with EOF (n==0) until Android scrcpy-server binds */
+        }
+        close(fd);
+        struct timespec ts = {0, 100 * 1000 * 1000};
+        nanosleep(&ts, NULL);
+    }
+    drain_server_logs(sess->server_log_fd);
+    return -1;
+}
+
 static int connect_local_port_with_server(int port, ScrcpySession *sess) {
     for (int attempt = 0; attempt < 35; attempt++) {
         drain_server_logs(sess->server_log_fd);
@@ -269,18 +308,11 @@ bool sx_scrcpy_start_native_session(ScrcpySession *sess, const PathProbeResult *
         sess->server_log_fd = log_pipe[0];
     }
 
-    /* 4. Connect video socket and read dummy byte before opening control socket */
-    sess->video_fd = connect_local_port_with_server(sess->local_port, sess);
+    /* 4. Retry connecting video socket until Android scrcpy-server binds and sends dummy 0x00 byte */
+    sess->video_fd = connect_video_wait_dummy(sess->local_port, sess);
     if (sess->video_fd < 0) {
-        fprintf(stderr, "[scrcpy] Timeout conectando socket de video en puerto %d.\n", sess->local_port);
-        sx_scrcpy_stop_session(sess);
-        return false;
-    }
-
-    uint8_t dummy = 0;
-    if (!recv_exact(sess->video_fd, &dummy, 1)) {
-        drain_server_logs(sess->server_log_fd);
-        fprintf(stderr, "[scrcpy] Socket de video cerrado antes del handshake (version=%s).\n", ver);
+        fprintf(stderr, "[scrcpy] Timeout/error esperando handshake dummy de video (version=%s, puerto=%d).\n",
+                ver, sess->local_port);
         sx_scrcpy_stop_session(sess);
         return false;
     }

@@ -48,7 +48,7 @@ static bool should_skip_dir(const char *name) {
 }
 
 static bool search_file_recursive(const char *dir_path, const char *target_name,
-                                  char *out_path, size_t out_size, int depth) {
+                                  bool require_exec, char *out_path, size_t out_size, int depth) {
     if (depth > 3 || !sx_dir_exists(dir_path)) return false;
     DIR *d = opendir(dir_path);
     if (!d) return false;
@@ -58,13 +58,16 @@ static bool search_file_recursive(const char *dir_path, const char *target_name,
         if (should_skip_dir(ent->d_name)) continue;
         char full[SX_MAX_PATH];
         join_path(full, sizeof(full), dir_path, ent->d_name);
-        if (strcmp(ent->d_name, target_name) == 0 && sx_file_exists(full)) {
-            sx_safe_strcpy(out_path, out_size, full);
-            closedir(d);
-            return true;
+        if (strcmp(ent->d_name, target_name) == 0) {
+            bool ok = require_exec ? sx_is_executable(full) : sx_file_exists(full);
+            if (ok) {
+                sx_safe_strcpy(out_path, out_size, full);
+                closedir(d);
+                return true;
+            }
         }
         if (sx_dir_exists(full)) {
-            if (search_file_recursive(full, target_name, out_path, out_size, depth + 1)) {
+            if (search_file_recursive(full, target_name, require_exec, out_path, out_size, depth + 1)) {
                 closedir(d);
                 return true;
             }
@@ -110,12 +113,15 @@ void sx_probe_paths(const char *scrcpy_dir, const char *xess_dir, PathProbeResul
     memset(out, 0, sizeof(*out));
     sx_probe_dg2_driver(&out->dg2);
 
-    /* Probe scrcpy directory */
+    /* Probe scrcpy directory (direct or nested subfolder) */
     if (scrcpy_dir && sx_dir_exists(scrcpy_dir)) {
         char candidate[SX_MAX_PATH];
 
         join_path(candidate, sizeof(candidate), scrcpy_dir, "scrcpy");
         if (sx_is_executable(candidate)) {
+            out->has_scrcpy_bin = true;
+            sx_safe_strcpy(out->scrcpy_bin_path, sizeof(out->scrcpy_bin_path), candidate);
+        } else if (search_file_recursive(scrcpy_dir, "scrcpy", true, candidate, sizeof(candidate), 0)) {
             out->has_scrcpy_bin = true;
             sx_safe_strcpy(out->scrcpy_bin_path, sizeof(out->scrcpy_bin_path), candidate);
         }
@@ -124,7 +130,7 @@ void sx_probe_paths(const char *scrcpy_dir, const char *xess_dir, PathProbeResul
         if (sx_file_exists(candidate)) {
             out->has_scrcpy_server = true;
             sx_safe_strcpy(out->scrcpy_server_path, sizeof(out->scrcpy_server_path), candidate);
-        } else if (search_file_recursive(scrcpy_dir, "scrcpy-server", candidate, sizeof(candidate), 0)) {
+        } else if (search_file_recursive(scrcpy_dir, "scrcpy-server", false, candidate, sizeof(candidate), 0)) {
             out->has_scrcpy_server = true;
             sx_safe_strcpy(out->scrcpy_server_path, sizeof(out->scrcpy_server_path), candidate);
         }
@@ -133,9 +139,21 @@ void sx_probe_paths(const char *scrcpy_dir, const char *xess_dir, PathProbeResul
         if (sx_is_executable(candidate)) {
             out->has_adb_in_dir = true;
             sx_safe_strcpy(out->adb_bin_path, sizeof(out->adb_bin_path), candidate);
+        } else if (search_file_recursive(scrcpy_dir, "adb", true, candidate, sizeof(candidate), 0)) {
+            out->has_adb_in_dir = true;
+            sx_safe_strcpy(out->adb_bin_path, sizeof(out->adb_bin_path), candidate);
         }
 
         if (out->has_scrcpy_bin) {
+            read_scrcpy_version(out->scrcpy_bin_path, out->scrcpy_version, sizeof(out->scrcpy_version));
+        }
+    }
+
+    if (!out->has_scrcpy_bin) {
+        char path_scrcpy[SX_MAX_PATH];
+        if (sx_find_in_path("scrcpy", path_scrcpy, sizeof(path_scrcpy))) {
+            out->has_scrcpy_bin = true;
+            sx_safe_strcpy(out->scrcpy_bin_path, sizeof(out->scrcpy_bin_path), path_scrcpy);
             read_scrcpy_version(out->scrcpy_bin_path, out->scrcpy_version, sizeof(out->scrcpy_version));
         }
     }
@@ -156,27 +174,27 @@ void sx_probe_paths(const char *scrcpy_dir, const char *xess_dir, PathProbeResul
         out->xess_dir_valid = true;
         char found[SX_MAX_PATH];
 
-        if (search_file_recursive(xess_dir, "xess_vk.h", found, sizeof(found), 0) ||
-            search_file_recursive(xess_dir, "xess.h", found, sizeof(found), 0)) {
+        if (search_file_recursive(xess_dir, "xess_vk.h", false, found, sizeof(found), 0) ||
+            search_file_recursive(xess_dir, "xess.h", false, found, sizeof(found), 0)) {
             out->has_xess_headers = true;
         }
-        if (search_file_recursive(xess_dir, "xess_fg.h", found, sizeof(found), 0)) {
+        if (search_file_recursive(xess_dir, "xess_fg.h", false, found, sizeof(found), 0)) {
             out->has_xess_fg_header = true;
         }
-        if (search_file_recursive(xess_dir, "libxess.so", found, sizeof(found), 0)) {
+        if (search_file_recursive(xess_dir, "libxess.so", false, found, sizeof(found), 0)) {
             out->has_xess_linux_so = true;
             sx_safe_strcpy(out->xess_so_path, sizeof(out->xess_so_path), found);
         }
-        if (search_file_recursive(xess_dir, "libxess_fg.so", found, sizeof(found), 0)) {
+        if (search_file_recursive(xess_dir, "libxess_fg.so", false, found, sizeof(found), 0)) {
             out->has_xess_fg_linux_so = true;
             sx_safe_strcpy(out->xess_fg_so_path, sizeof(out->xess_fg_so_path), found);
         }
-        if (search_file_recursive(xess_dir, "libxess.dll", found, sizeof(found), 0)) {
+        if (search_file_recursive(xess_dir, "libxess.dll", false, found, sizeof(found), 0)) {
             out->has_xess_windows_dll = true;
             sx_safe_strcpy(out->xess_dll_path, sizeof(out->xess_dll_path), found);
             sx_inspect_pe_dll(found, &out->xess_pe);
         }
-        if (search_file_recursive(xess_dir, "libxess_fg.dll", found, sizeof(found), 0)) {
+        if (search_file_recursive(xess_dir, "libxess_fg.dll", false, found, sizeof(found), 0)) {
             out->has_xess_windows_dll = true;
             sx_safe_strcpy(out->xess_fg_dll_path, sizeof(out->xess_fg_dll_path), found);
         }
