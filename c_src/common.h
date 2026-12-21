@@ -93,6 +93,7 @@ typedef struct {
     int bit_rate_mbps;
     XessPreset xess_preset;
     bool enable_frame_gen;
+    int fg_multiplier;
     bool pipeline_mode;
     bool no_audio;
     bool turn_screen_off;

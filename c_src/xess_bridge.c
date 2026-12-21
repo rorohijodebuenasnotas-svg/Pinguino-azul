@@ -41,6 +41,10 @@ bool sx_xess_init(XessContext *ctx, const PathProbeResult *probe,
     ctx->input_height = in_h;
 
     float scale = sx_xess_preset_scale(preset);
+    int max_dim = (in_w > in_h) ? in_w : in_h;
+    if ((float)max_dim * scale > 3840.0f && max_dim > 0) {
+        scale = 3840.0f / (float)max_dim;
+    }
     ctx->output_width = (int)lroundf((float)in_w * scale);
     ctx->output_height = (int)lroundf((float)in_h * scale);
 

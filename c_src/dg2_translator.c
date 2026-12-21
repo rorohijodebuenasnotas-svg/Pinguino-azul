@@ -29,8 +29,8 @@ typedef struct {
     uint32_t deviceType;
     char deviceName[256];
     uint8_t pipelineCacheUUID[16];
-    uint8_t limits[504];
-    uint8_t sparse[20];
+    uint32_t _pad_before_limits;
+    uint64_t limits_and_sparse[66]; /* 504B limits + 20B sparse + 4B tail pad = 528B */
 } SxVkPhysicalDeviceProperties;
 
 typedef struct {

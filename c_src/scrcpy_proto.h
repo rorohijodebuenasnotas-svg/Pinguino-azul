@@ -49,6 +49,8 @@ bool sx_scrcpy_send_touch(ScrcpySession *sess, uint8_t action, uint64_t pointer_
 
 bool sx_scrcpy_send_keycode(ScrcpySession *sess, uint8_t action, int32_t keycode);
 
+bool sx_scrcpy_set_screen_power_mode(ScrcpySession *sess, uint8_t mode);
+
 /* Reads one scrcpy frame packet (12B header + payload) from video_fd */
 int sx_scrcpy_read_video_packet(ScrcpySession *sess, uint8_t *buf, size_t buf_cap,
                                 uint64_t *out_pts_flags);

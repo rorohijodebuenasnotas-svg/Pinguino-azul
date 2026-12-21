@@ -54,6 +54,7 @@ class ScrcpyXessLauncher:
         self.selected_device_label = tk.StringVar(value="")
         self.xess_preset = tk.StringVar(value="quality")
         self.frame_gen = tk.BooleanVar(value=True)
+        self.fg_mult = tk.IntVar(value=4)
         self.pipeline_mode = tk.BooleanVar(value=True)
         self.max_size = tk.IntVar(value=1920)
         self.max_fps = tk.IntVar(value=60)
@@ -104,7 +105,18 @@ class ScrcpyXessLauncher:
         style.configure("Danger.TButton", background=DANGER, foreground="#ffffff", font=("Sans", 10, "bold"))
         style.configure("TCheckbutton", background=PANEL, foreground=FG)
         style.configure("TRadiobutton", background=PANEL, foreground=FG)
-        style.configure("TCombobox", fieldbackground=PANEL_ALT, background=PANEL_ALT, foreground=FG)
+        style.configure("TCombobox", fieldbackground=PANEL_ALT, background=PANEL_ALT, foreground=FG, arrowcolor=FG)
+        style.map(
+            "TCombobox",
+            fieldbackground=[("readonly", PANEL_ALT), ("disabled", "#141820")],
+            foreground=[("readonly", FG), ("disabled", MUTED)],
+            selectbackground=[("readonly", PANEL_ALT)],
+            selectforeground=[("readonly", FG)],
+        )
+        self.root.option_add("*TCombobox*Listbox.background", PANEL_ALT)
+        self.root.option_add("*TCombobox*Listbox.foreground", FG)
+        self.root.option_add("*TCombobox*Listbox.selectBackground", ACCENT)
+        self.root.option_add("*TCombobox*Listbox.selectForeground", "#0b0e12")
 
     def _load_saved_config(self):
         if os.path.isfile(CONFIG_PATH):
@@ -115,6 +127,7 @@ class ScrcpyXessLauncher:
                 self.xess_dir.set(data.get("xess_dir", ""))
                 self.xess_preset.set(data.get("xess_preset", "quality"))
                 self.frame_gen.set(bool(data.get("frame_gen", True)))
+                self.fg_mult.set(int(data.get("fg_mult", 4)))
                 self.pipeline_mode.set(bool(data.get("pipeline_mode", True)))
                 self.max_size.set(int(data.get("max_size", 1920)))
                 self.max_fps.set(int(data.get("max_fps", 60)))
@@ -133,6 +146,7 @@ class ScrcpyXessLauncher:
             "xess_dir": self.xess_dir.get().strip(),
             "xess_preset": self.xess_preset.get(),
             "frame_gen": self.frame_gen.get(),
+            "fg_mult": self.fg_mult.get(),
             "pipeline_mode": self.pipeline_mode.get(),
             "max_size": self.max_size.get(),
             "max_fps": self.max_fps.get(),
@@ -237,7 +251,20 @@ class ScrcpyXessLauncher:
         self.cmb_preset.bind("<<ComboboxSelected>>", self._on_preset_changed)
         self.cmb_preset.pack(fill="x", pady=(0, 8))
 
-        ttk.Checkbutton(frm, text="Activar Frame Generation (XeSS-FG / Flujo Optico)", variable=self.frame_gen).pack(anchor="w", pady=3)
+        tk.Label(frm, text="Frame Generation (XeSS-FG DG2):", bg=PANEL, fg=MUTED).pack(anchor="w", pady=(2, 2))
+        fg_opts = [
+            ("Desactivado (1x real)", 1),
+            ("2x (1 cuadro interp.)", 2),
+            ("4x (3 cuadros interp.)", 4),
+        ]
+        self.fg_map = {label: val for label, val in fg_opts}
+        self.fg_rev = {val: label for label, val in fg_opts}
+        cur_fg = self.fg_mult.get() if self.frame_gen.get() else 1
+        self.cmb_fg = ttk.Combobox(frm, values=[o[0] for o in fg_opts], state="readonly")
+        self.cmb_fg.set(self.fg_rev.get(cur_fg, "4x (3 cuadros interp.)"))
+        self.cmb_fg.bind("<<ComboboxSelected>>", self._on_fg_changed)
+        self.cmb_fg.pack(fill="x", pady=(0, 6))
+
         ttk.Checkbutton(frm, text="Sockets nativos + Keymapper en vivo", variable=self.pipeline_mode).pack(anchor="w", pady=3)
 
         ttk.Separator(parent, orient="horizontal").pack(fill="x", padx=12, pady=10)
@@ -322,6 +349,13 @@ class ScrcpyXessLauncher:
         label = self.cmb_preset.get()
         if label in self.preset_map:
             self.xess_preset.set(self.preset_map[label])
+
+    def _on_fg_changed(self, _e=None):
+        label = self.cmb_fg.get()
+        if label in self.fg_map:
+            val = self.fg_map[label]
+            self.fg_mult.set(val)
+            self.frame_gen.set(val > 1)
 
     def _ensure_c_core_ready(self):
         if not os.path.isfile(CORE_BIN):
@@ -470,8 +504,10 @@ class ScrcpyXessLauncher:
             "--bitrate", str(self.bitrate.get()),
             "--codec", self.codec.get(),
         ]
-        if self.frame_gen.get():
-            cmd.append("--frame-gen")
+        if self.frame_gen.get() and self.fg_mult.get() > 1:
+            cmd.extend(["--frame-gen", "--fg-mult", str(self.fg_mult.get())])
+        else:
+            cmd.extend(["--fg-mult", "1"])
         if self.pipeline_mode.get():
             cmd.append("--pipeline-mode")
         if self.no_audio.get():

@@ -2,6 +2,8 @@
 #include "common.h"
 #include "adb_monitor.h"
 #include "dg2_translator.h"
+#include "dg2_spirv_shaders.h"
+#include "dg2_vulkan_compute.h"
 #include "keymapper.h"
 #include "scrcpy_proto.h"
 #include "video_pipeline.h"
@@ -209,6 +211,12 @@ static int run_self_tests(void) {
     free(mid);
     free(upscaled);
 
+    printf("[TEST] 6. SPIR-V compute shader module validation...\n");
+    assert(dg2_upscale_cas_spv[0] == 0x07230203u);
+    assert(dg2_upscale_cas_spv[1] == 0x00010000u);
+    assert(dg2_frame_interp_spv[0] == 0x07230203u);
+    assert(dg2_frame_interp_spv[1] == 0x00010000u);
+
     printf("[TEST] ALL C CORE SELF-TESTS PASSED.\n");
     return 0;
 }
@@ -231,6 +239,7 @@ int main(int argc, char **argv) {
     cfg.max_fps = 60;
     cfg.bit_rate_mbps = 16;
     cfg.xess_preset = XESS_PRESET_QUALITY;
+    cfg.fg_multiplier = 4;
 
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--scrcpy-dir") == 0 && i + 1 < argc) {
@@ -245,6 +254,15 @@ int main(int argc, char **argv) {
             cfg.xess_preset = parse_preset(argv[++i]);
         } else if (strcmp(argv[i], "--frame-gen") == 0) {
             cfg.enable_frame_gen = true;
+        } else if (strcmp(argv[i], "--fg-mult") == 0 && i + 1 < argc) {
+            int mult = atoi(argv[++i]);
+            if (mult == 2 || mult == 4) {
+                cfg.fg_multiplier = mult;
+                cfg.enable_frame_gen = true;
+            } else {
+                cfg.fg_multiplier = 1;
+                cfg.enable_frame_gen = false;
+            }
         } else if (strcmp(argv[i], "--pipeline-mode") == 0) {
             cfg.pipeline_mode = true;
         } else if (strcmp(argv[i], "--no-audio") == 0) {

@@ -115,6 +115,12 @@ bool sx_scrcpy_send_keycode(ScrcpySession *sess, uint8_t action, int32_t keycode
     return len == 14 && send_all(sess->control_fd, pkt, len);
 }
 
+bool sx_scrcpy_set_screen_power_mode(ScrcpySession *sess, uint8_t mode) {
+    if (!sess || sess->control_fd < 0) return false;
+    uint8_t pkt[2] = {SC_CONTROL_MSG_TYPE_SET_SCREEN_POWER_MODE, mode};
+    return send_all(sess->control_fd, pkt, sizeof(pkt));
+}
+
 int sx_scrcpy_read_video_packet(ScrcpySession *sess, uint8_t *buf, size_t buf_cap,
                                 uint64_t *out_pts_flags) {
     if (!sess || sess->video_fd < 0 || !buf) return -1;
@@ -153,6 +159,10 @@ static void drain_server_logs(int log_fd) {
     while ((n = read(log_fd, buf, sizeof(buf) - 1)) > 0) {
         buf[n] = '\0';
         fprintf(stderr, "[scrcpy-server] %s", buf);
+        if (strstr(buf, "INJECT_EVENTS") != NULL || strstr(buf, "Security settings") != NULL) {
+            fprintf(stderr,
+                    "[AVISO Xiaomi/MIUI] Activa \"Depuracion USB (Ajustes de seguridad)\" en Opciones de desarrollador del celular para permitir toques y keymapping.\n");
+        }
     }
 }
 

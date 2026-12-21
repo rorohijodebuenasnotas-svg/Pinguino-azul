@@ -9,6 +9,7 @@ SRCS := \
 	c_src/common.c \
 	c_src/adb_monitor.c \
 	c_src/dg2_translator.c \
+	c_src/dg2_vulkan_compute.c \
 	c_src/xess_bridge.c \
 	c_src/scrcpy_proto.c \
 	c_src/keymapper.c \
