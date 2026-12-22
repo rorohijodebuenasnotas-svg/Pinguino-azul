@@ -42,11 +42,18 @@ bool sx_xess_init(XessContext *ctx, const PathProbeResult *probe,
 
     float scale = sx_xess_preset_scale(preset);
     int max_dim = (in_w > in_h) ? in_w : in_h;
-    if ((float)max_dim * scale > 3840.0f && max_dim > 0) {
-        scale = 3840.0f / (float)max_dim;
+    /* Cap at 2560px max dim to avoid choking PCIe readback at 4K while preserving crisp 1080p/1440p upscaling */
+    if ((float)max_dim * scale > 2560.0f && max_dim > 0) {
+        scale = 2560.0f / (float)max_dim;
     }
-    ctx->output_width = (int)lroundf((float)in_w * scale);
-    ctx->output_height = (int)lroundf((float)in_h * scale);
+    int ow = (int)lroundf((float)in_w * scale);
+    int oh = (int)lroundf((float)in_h * scale);
+    if (ow > 2) ow &= ~1;
+    if (oh > 2) oh &= ~1;
+    if (ow < 2) ow = 2;
+    if (oh < 2) oh = 2;
+    ctx->output_width = ow;
+    ctx->output_height = oh;
 
     ctx->libvulkan_handle = dlopen("libvulkan.so.1", RTLD_LAZY);
     if (ctx->libvulkan_handle) {
@@ -218,12 +225,22 @@ static void *upscale_slice_worker(void *arg) {
 
             uint8_t *dst = job->out_rgba + ((size_t)y * (size_t)out_w + (size_t)x) * 4;
             for (int c = 0; c < 3; c++) {
-                float top = (float)p00[c] * (1.0f - fx) + (float)p10[c] * fx;
-                float bot = (float)p01[c] * (1.0f - fx) + (float)p11[c] * fx;
+                float c00 = (float)p00[c], c10 = (float)p10[c];
+                float c01 = (float)p01[c], c11 = (float)p11[c];
+                float top = c00 * (1.0f - fx) + c10 * fx;
+                float bot = c01 * (1.0f - fx) + c11 * fx;
                 float base = top * (1.0f - fy) + bot * fy;
                 if (sharp > 0.0f) {
-                    float nbr = 0.25f * ((float)pup[c] + (float)plf[c] + (float)p10[c] + (float)p01[c]);
+                    float nbr = 0.25f * ((float)pup[c] + (float)plf[c] + c10 + c01);
                     base += (base - nbr) * sharp;
+                    float mn = c00 < c10 ? c00 : c10;
+                    if (c01 < mn) mn = c01;
+                    if (c11 < mn) mn = c11;
+                    float mx = c00 > c10 ? c00 : c10;
+                    if (c01 > mx) mx = c01;
+                    if (c11 > mx) mx = c11;
+                    if (base < mn) base = mn;
+                    if (base > mx) base = mx;
                 }
                 dst[c] = clamp_u8((int)lroundf(base));
             }

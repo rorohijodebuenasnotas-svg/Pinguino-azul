@@ -3,6 +3,7 @@
 #include "adb_monitor.h"
 #include "dg2_vulkan_compute.h"
 #include "overlay_draw.h"
+#include "sps_parser.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -29,6 +30,8 @@
 #define SX_SDL_TEXTUREACCESS_STREAMING 1
 
 #define SX_SDL_QUIT 0x100u
+#define SX_SDL_WINDOWEVENT 0x200u
+#define SX_SDL_WINDOWEVENT_FOCUS_LOST 13u
 #define SX_SDL_KEYDOWN 0x300u
 #define SX_SDL_KEYUP 0x301u
 #define SX_SDL_MOUSEMOTION 0x400u
@@ -40,9 +43,12 @@ typedef struct {
     void *lib;
     int (*Init)(uint32_t flags);
     void (*Quit)(void);
+    int (*SetHint)(const char *name, const char *value);
     void *(*CreateWindow)(const char *title, int x, int y, int w, int h, uint32_t flags);
     void (*DestroyWindow)(void *win);
     void (*GetWindowSize)(void *win, int *w, int *h);
+    void (*SetWindowSize)(void *win, int w, int h);
+    void (*SetWindowTitle)(void *win, const char *title);
     void *(*CreateRenderer)(void *win, int index, uint32_t flags);
     void (*DestroyRenderer)(void *ren);
     void *(*CreateTexture)(void *ren, uint32_t fmt, int access, int w, int h);
@@ -77,9 +83,12 @@ static bool load_sdl2(Sdl2Api *s) {
 
     s->Init = (int (*)(uint32_t))dlsym(s->lib, "SDL_Init");
     s->Quit = (void (*)(void))dlsym(s->lib, "SDL_Quit");
+    s->SetHint = (int (*)(const char *, const char *))dlsym(s->lib, "SDL_SetHint");
     s->CreateWindow = (void *(*)(const char *, int, int, int, int, uint32_t))dlsym(s->lib, "SDL_CreateWindow");
     s->DestroyWindow = (void (*)(void *))dlsym(s->lib, "SDL_DestroyWindow");
     s->GetWindowSize = (void (*)(void *, int *, int *))dlsym(s->lib, "SDL_GetWindowSize");
+    s->SetWindowSize = (void (*)(void *, int, int))dlsym(s->lib, "SDL_SetWindowSize");
+    s->SetWindowTitle = (void (*)(void *, const char *))dlsym(s->lib, "SDL_SetWindowTitle");
     s->CreateRenderer = (void *(*)(void *, int, uint32_t))dlsym(s->lib, "SDL_CreateRenderer");
     s->DestroyRenderer = (void (*)(void *))dlsym(s->lib, "SDL_DestroyRenderer");
     s->CreateTexture = (void *(*)(void *, uint32_t, int, int, int))dlsym(s->lib, "SDL_CreateTexture");
@@ -131,6 +140,18 @@ bool sx_video_pipeline_available(char *out_reason, size_t reason_size) {
 typedef struct {
     ScrcpySession *sess;
     int to_ffmpeg_fd;
+    bool is_hevc;
+    int cur_w;
+    int cur_h;
+    pthread_mutex_t cfg_lock;
+    bool pending_reconfig;
+    int pending_w;
+    int pending_h;
+    uint8_t *pending_cfg_pkt;
+    size_t pending_cfg_len;
+    size_t pending_cfg_cap;
+    volatile bool pause_for_reconfig;
+    volatile bool adb_dims_check;
     volatile uint64_t packet_count;
     volatile bool stop;
 } SocketPumpArgs;
@@ -146,6 +167,7 @@ typedef struct {
 } FrameReaderArgs;
 
 static bool write_all_fd(int fd, const uint8_t *buf, size_t len) {
+    if (fd < 0) return false;
     size_t off = 0;
     while (off < len) {
         ssize_t n = write(fd, buf + off, len - off);
@@ -156,6 +178,28 @@ static bool write_all_fd(int fd, const uint8_t *buf, size_t len) {
         off += (size_t)n;
     }
     return true;
+}
+
+static bool packet_may_contain_sps(const uint8_t *pkt, int len, bool is_hevc) {
+    int scan_lim = (len < 512) ? len : 512;
+    for (int i = 0; i + 4 < scan_lim; i++) {
+        if (pkt[i] == 0x00 && pkt[i + 1] == 0x00) {
+            int hdr_idx = -1;
+            if (pkt[i + 2] == 0x01) {
+                hdr_idx = i + 3;
+            } else if (i + 5 < scan_lim && pkt[i + 2] == 0x00 && pkt[i + 3] == 0x01) {
+                hdr_idx = i + 4;
+            }
+            if (hdr_idx >= 0 && hdr_idx < len) {
+                if (!is_hevc) {
+                    if ((pkt[hdr_idx] & 0x1Fu) == 7u) return true;
+                } else {
+                    if (((pkt[hdr_idx] >> 1) & 0x3Fu) == 33u) return true;
+                }
+            }
+        }
+    }
+    return false;
 }
 
 static void *socket_to_ffmpeg_pump(void *arg) {
@@ -181,11 +225,77 @@ static void *socket_to_ffmpeg_pump(void *arg) {
                    is_config ? "config SPS/PPS" : "frame");
             fflush(stdout);
         }
-        if (!write_all_fd(p->to_ffmpeg_fd, pkt, (size_t)len)) break;
+
+        /* Real-time H.264/HEVC SPS inspection (scans past AUD/SEI/PPS) detects phone rotation */
+        if (is_config || packet_may_contain_sps(pkt, len, p->is_hevc)) {
+            int nw = 0, nh = 0;
+            if (sx_sps_parse_dims(pkt, (size_t)len, p->is_hevc, &nw, &nh)) {
+                nw &= ~1;
+                nh &= ~1;
+                pthread_mutex_lock(&p->cfg_lock);
+                bool changed = (nw >= 16 && nh >= 16 && (nw != p->cur_w || nh != p->cur_h));
+                bool copied_cfg = false;
+                if (changed) {
+                    if ((size_t)len > p->pending_cfg_cap) {
+                        uint8_t *nb = (uint8_t *)realloc(p->pending_cfg_pkt, (size_t)len);
+                        if (nb) {
+                            p->pending_cfg_pkt = nb;
+                            p->pending_cfg_cap = (size_t)len;
+                        }
+                    }
+                    if (p->pending_cfg_pkt && (size_t)len <= p->pending_cfg_cap) {
+                        memcpy(p->pending_cfg_pkt, pkt, (size_t)len);
+                        p->pending_cfg_len = (size_t)len;
+                        copied_cfg = true;
+                    } else {
+                        p->pending_cfg_len = 0;
+                    }
+                    p->pending_w = nw;
+                    p->pending_h = nh;
+                    p->pending_reconfig = true;
+                    p->pause_for_reconfig = true;
+                }
+                pthread_mutex_unlock(&p->cfg_lock);
+
+                if (changed) {
+                    while (p->pause_for_reconfig && !p->stop) {
+                        struct timespec ts = {0, 1000000};
+                        nanosleep(&ts, NULL);
+                    }
+                    if (p->stop) break;
+                    /* Skip resend when main thread already fed this exact packet to new ffmpeg */
+                    if (is_config || copied_cfg) continue;
+                }
+            } else if (is_config) {
+                /* Ask main thread to query oriented display size via ADB dumpsys as fallback */
+                p->adb_dims_check = true;
+            }
+        }
+
+        pthread_mutex_lock(&p->cfg_lock);
+        int fd = p->to_ffmpeg_fd;
+        pthread_mutex_unlock(&p->cfg_lock);
+        if (fd < 0) break;
+
+        if (!write_all_fd(fd, pkt, (size_t)len)) {
+            if (p->pause_for_reconfig) {
+                while (p->pause_for_reconfig && !p->stop) {
+                    struct timespec ts = {0, 1000000};
+                    nanosleep(&ts, NULL);
+                }
+                continue;
+            }
+            break;
+        }
     }
 
     free(pkt);
-    close(p->to_ffmpeg_fd);
+    pthread_mutex_lock(&p->cfg_lock);
+    if (p->to_ffmpeg_fd >= 0) {
+        close(p->to_ffmpeg_fd);
+        p->to_ffmpeg_fd = -1;
+    }
+    pthread_mutex_unlock(&p->cfg_lock);
     return NULL;
 }
 
@@ -201,9 +311,11 @@ static void *ffmpeg_frame_reader(void *arg) {
             if (n > 0) {
                 got += (size_t)n;
             } else if (n == 0) {
-                fprintf(stderr, "[Decoder] ffmpeg cerro la salida tras %llu cuadros.\n",
-                        (unsigned long long)r->decoded_frames);
-                fflush(stderr);
+                if (!r->stop) {
+                    fprintf(stderr, "[Decoder] ffmpeg cerro la salida tras %llu cuadros.\n",
+                            (unsigned long long)r->decoded_frames);
+                    fflush(stderr);
+                }
                 r->stop = true;
                 break;
             } else {
@@ -212,7 +324,7 @@ static void *ffmpeg_frame_reader(void *arg) {
                 break;
             }
         }
-        if (got == r->frame_bytes) {
+        if (got == r->frame_bytes && !r->stop) {
             pthread_mutex_lock(&r->lock);
             memcpy(r->shared_frame, local_buf, r->frame_bytes);
             r->has_new_frame = true;
@@ -223,6 +335,70 @@ static void *ffmpeg_frame_reader(void *arg) {
 
     free(local_buf);
     return NULL;
+}
+
+static bool spawn_ffmpeg(const char *ff_path, int in_w, int in_h, bool is_hevc,
+                         pid_t *out_pid, int *out_stdin_fd, int *out_stdout_fd, int *out_stderr_fd) {
+    int in_pipe[2], out_pipe[2], err_pipe[2];
+    if (pipe(in_pipe) != 0) return false;
+    if (pipe(out_pipe) != 0) { close(in_pipe[0]); close(in_pipe[1]); return false; }
+    if (pipe(err_pipe) != 0) {
+        close(in_pipe[0]); close(in_pipe[1]);
+        close(out_pipe[0]); close(out_pipe[1]);
+        return false;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(in_pipe[0]); close(in_pipe[1]);
+        close(out_pipe[0]); close(out_pipe[1]);
+        close(err_pipe[0]); close(err_pipe[1]);
+        return false;
+    }
+
+    if (pid == 0) {
+        dup2(in_pipe[0], STDIN_FILENO);
+        dup2(out_pipe[1], STDOUT_FILENO);
+        dup2(err_pipe[1], STDERR_FILENO);
+        close(in_pipe[0]); close(in_pipe[1]);
+        close(out_pipe[0]); close(out_pipe[1]);
+        close(err_pipe[0]); close(err_pipe[1]);
+
+        char size_arg[32];
+        snprintf(size_arg, sizeof(size_arg), "%dx%d", in_w, in_h);
+        const char *fmt = is_hevc ? "hevc" : "h264";
+        /* Slice threading gives faster decode with zero frame-buffering latency */
+        execl(ff_path, ff_path,
+              "-loglevel", "warning",
+              "-thread_type", "slice",
+              "-threads", "2",
+              "-probesize", "32",
+              "-analyzeduration", "0",
+              "-fpsprobesize", "0",
+              "-flags", "low_delay",
+              "-f", fmt,
+              "-i", "pipe:0",
+              "-f", "rawvideo",
+              "-pix_fmt", "rgba",
+              "-s", size_arg,
+              "-flush_packets", "1",
+              "pipe:1",
+              (char *)NULL);
+        _exit(127);
+    }
+
+    close(in_pipe[0]);
+    close(out_pipe[1]);
+    close(err_pipe[1]);
+
+    int err_flags = fcntl(err_pipe[0], F_GETFL, 0);
+    if (err_flags >= 0) fcntl(err_pipe[0], F_SETFL, err_flags | O_NONBLOCK);
+
+    *out_pid = pid;
+    *out_stdin_fd = in_pipe[1];
+    *out_stdout_fd = out_pipe[0];
+    *out_stderr_fd = err_pipe[0];
+    return true;
 }
 
 static void drain_fd_logs(int fd, const char *prefix) {
@@ -257,7 +433,7 @@ static void normalize_sdl_key(const char *sdl_name, char *out, size_t out_size) 
 static void overlay_toast(SxOverlayState *ov, const char *msg) {
     if (!ov || !msg) return;
     sx_safe_strcpy(ov->toast, sizeof(ov->toast), msg);
-    ov->toast_until_ms = now_ms() + 2000.0;
+    ov->toast_until_ms = now_ms() + 2200.0;
 }
 
 static void save_keymap_and_notify(const KeymapState *km, const char *path,
@@ -270,6 +446,60 @@ static void save_keymap_and_notify(const KeymapState *km, const char *path,
     } else {
         overlay_toast(ov, "ERROR GUARDANDO PERFIL JSON");
     }
+}
+
+static void compute_window_size_for_video(int vid_w, int vid_h, int *out_win_w, int *out_win_h) {
+    int w = (vid_w > 0) ? vid_w : 1280;
+    int h = (vid_h > 0) ? vid_h : 720;
+    int max_w = (w >= h) ? 1280 : 600;
+    int max_h = (w >= h) ? 760 : 900;
+    if (w > max_w) {
+        float r = (float)max_w / (float)w;
+        w = max_w;
+        h = (int)lroundf((float)h * r);
+    }
+    if (h > max_h) {
+        float r = (float)max_h / (float)h;
+        h = max_h;
+        w = (int)lroundf((float)w * r);
+    }
+    if (w < 320) w = 320;
+    if (h < 240) h = 240;
+    *out_win_w = w;
+    *out_win_h = h;
+}
+
+static void compute_video_viewport(int win_w, int win_h, int vid_w, int vid_h, SxSdlRect *out) {
+    if (win_w <= 0 || win_h <= 0 || vid_w <= 0 || vid_h <= 0) {
+        out->x = 0; out->y = 0; out->w = win_w; out->h = win_h;
+        return;
+    }
+    float win_ar = (float)win_w / (float)win_h;
+    float vid_ar = (float)vid_w / (float)vid_h;
+    if (fabsf(win_ar - vid_ar) < 0.01f) {
+        out->x = 0; out->y = 0; out->w = win_w; out->h = win_h;
+        return;
+    }
+    if (win_ar > vid_ar) {
+        out->h = win_h;
+        out->w = (int)lroundf((float)win_h * vid_ar);
+        out->x = (win_w - out->w) / 2;
+        out->y = 0;
+    } else {
+        out->w = win_w;
+        out->h = (int)lroundf((float)win_w / vid_ar);
+        out->x = 0;
+        out->y = (win_h - out->h) / 2;
+    }
+}
+
+static void window_to_norm_vp(int mx, int my, const SxSdlRect *vp, float *out_nx, float *out_ny) {
+    float nx = (vp->w > 0) ? ((float)(mx - vp->x) / (float)vp->w) : 0.5f;
+    float ny = (vp->h > 0) ? ((float)(my - vp->y) / (float)vp->h) : 0.5f;
+    if (nx < 0.0f) nx = 0.0f; else if (nx > 1.0f) nx = 1.0f;
+    if (ny < 0.0f) ny = 0.0f; else if (ny > 1.0f) ny = 1.0f;
+    *out_nx = nx;
+    *out_ny = ny;
 }
 
 static void check_stdin_commands(KeymapState *km, ScrcpySession *sess,
@@ -302,10 +532,21 @@ static void check_stdin_commands(KeymapState *km, ScrcpySession *sess,
                 *overlay_dirty = true;
             } else if (strcmp(cmd, "MOUSE_DELTA") == 0 && arg1[0] && arg2[0]) {
                 sx_keymap_handle_mouse_delta(km, sess, strtof(arg1, NULL), strtof(arg2, NULL));
-            } else if (strcmp(cmd, "RELOAD_KEYMAP") == 0 && arg1[0]) {
-                sx_keymap_load_json(km, arg1);
-                overlay_toast(ov, "PERFIL RECARGADO");
-                *overlay_dirty = true;
+            } else if (strncmp(tok, "RELOAD_KEYMAP ", 14) == 0) {
+                const char *kpath = tok + 14;
+                while (*kpath == ' ') kpath++;
+                if (*kpath) {
+                    sx_keymap_release_all(km, sess);
+                    if (sdl->SetRelativeMouseMode) sdl->SetRelativeMouseMode(0);
+                    if (sx_keymap_load_json(km, kpath)) {
+                        printf("[Keymap] Recargadas %d teclas desde %s\n", km->count, kpath);
+                        fflush(stdout);
+                        overlay_toast(ov, "PERFIL RECARGADO");
+                    } else {
+                        overlay_toast(ov, "ERROR AL RECARGAR PERFIL");
+                    }
+                    *overlay_dirty = true;
+                }
             } else if (strcmp(cmd, "TOGGLE_OVERLAY") == 0) {
                 ov->show_overlay = !ov->show_overlay;
                 *overlay_dirty = true;
@@ -319,7 +560,7 @@ static void check_stdin_commands(KeymapState *km, ScrcpySession *sess,
                     ov->resizing_dpad = false;
                     save_keymap_and_notify(km, keymap_path, in_w, in_h, ov);
                 } else {
-                    sx_keymap_reset_runtime(km);
+                    sx_keymap_release_all(km, sess);
                     if (sdl->SetRelativeMouseMode) sdl->SetRelativeMouseMode(0);
                     ov->show_overlay = true;
                     ov->edit_mode = true;
@@ -330,7 +571,7 @@ static void check_stdin_commands(KeymapState *km, ScrcpySession *sess,
                 }
                 *overlay_dirty = true;
             } else if (strcmp(cmd, "ADD_TAP") == 0) {
-                sx_keymap_reset_runtime(km);
+                sx_keymap_release_all(km, sess);
                 if (sdl->SetRelativeMouseMode) sdl->SetRelativeMouseMode(0);
                 ov->show_overlay = true;
                 ov->edit_mode = true;
@@ -387,7 +628,7 @@ static bool detect_scene_cut(const uint8_t *prev_rgba, const uint8_t *curr_rgba,
     size_t total_px = (size_t)w * (size_t)h;
     if (total_px == 0) return false;
     uint32_t sum_diff = 0;
-    const int samples = 64;
+    const int samples = 48;
     for (int s = 0; s < samples; s++) {
         size_t idx = ((total_px * (size_t)(s + 1)) / (size_t)(samples + 1)) * 4;
         int dr = abs((int)curr_rgba[idx]     - (int)prev_rgba[idx]);
@@ -415,7 +656,7 @@ static void sample_nonblack(const uint8_t *in_rgba, int in_w, int in_h,
 }
 
 static bool present_rgba(Sdl2Api *sdl, void *win, void *ren, void *tex,
-                         const uint8_t *rgba, int out_w, bool update_tex,
+                         const uint8_t *rgba, int out_w, int out_h, bool update_tex,
                          const SxOverlayDrawApi *ov_api,
                          const KeymapState *km, const SxOverlayState *ov,
                          int fallback_w, int fallback_h, double t_now,
@@ -424,14 +665,17 @@ static bool present_rgba(Sdl2Api *sdl, void *win, void *ren, void *tex,
     if (update_tex && rgba) {
         urc = sdl->UpdateTexture(tex, NULL, rgba, out_w * 4);
     }
-    if (sdl->SetRenderDrawColor) {
-        sdl->SetRenderDrawColor(ren, 12, 16, 22, 255);
-    }
-    sdl->RenderClear(ren);
-    int crc = sdl->RenderCopy(ren, tex, NULL, NULL);
     int cw = fallback_w, ch = fallback_h;
     if (sdl->GetWindowSize) sdl->GetWindowSize(win, &cw, &ch);
-    sx_overlay_render(ov_api, ren, km, ov, cw, ch, t_now);
+    SxSdlRect vp;
+    compute_video_viewport(cw, ch, out_w, out_h, &vp);
+
+    if (sdl->SetRenderDrawColor) {
+        sdl->SetRenderDrawColor(ren, 8, 10, 14, 255);
+    }
+    sdl->RenderClear(ren);
+    int crc = sdl->RenderCopy(ren, tex, NULL, &vp);
+    sx_overlay_render(ov_api, ren, km, ov, cw, ch, &vp, t_now);
     sdl->RenderPresent(ren);
     if (log_err && (urc != 0 || crc != 0)) {
         fprintf(stderr, "[SDL2 error] Update=%d Copy=%d: %s\n",
@@ -462,7 +706,7 @@ int sx_video_pipeline_run(ScrcpySession *sess, XessContext *xess,
         if (cfg && (cfg->fg_multiplier == 2 || cfg->fg_multiplier == 4)) {
             fg_mult = cfg->fg_multiplier;
         } else {
-            fg_mult = 4; /* prioritize Frame Gen 4x by default when enabled */
+            fg_mult = 4;
         }
     }
 
@@ -473,25 +717,23 @@ int sx_video_pipeline_run(ScrcpySession *sess, XessContext *xess,
     float cut_thresh = 44.0f;
     float base_sharp = 0.28f;
     if (fg_profile == 1) {
-        fg_base_flags = 1u | (codm_hud_mode == 1 ? 8u : 0u); /* CoDM MP/BR HUD Shield */
+        fg_base_flags = 1u | (codm_hud_mode == 1 ? 8u : 0u);
         fg_profile_name = (codm_hud_mode == 1) ? "CoDM-BR" : "CoDM-MP";
         cut_thresh = 34.0f;
-        base_sharp = 0.38f;
+        base_sharp = 0.36f;
     } else if (fg_profile == 2) {
-        fg_base_flags = 3u | (codm_hud_mode == 1 ? 8u : 0u); /* CoDM HUD Shield + Ultra-Sharp cutoff */
+        fg_base_flags = 3u | (codm_hud_mode == 1 ? 8u : 0u);
         fg_profile_name = (codm_hud_mode == 1) ? "UltraSharp-BR" : "UltraSharp-MP";
         cut_thresh = 28.0f;
         base_sharp = 0.42f;
     }
 
-    /* Wake or turn off physical phone screen cleanly via control socket */
     if (cfg && cfg->turn_screen_off) {
         sx_scrcpy_set_screen_power_mode(sess, 0);
     } else {
         sx_scrcpy_set_screen_power_mode(sess, 2);
     }
 
-    /* Initialize Vulkan Compute Shaders directly on Intel DG2 GPU */
     Dg2VulkanCompute vk_comp;
     float sharp = (xess->preset == XESS_PRESET_OFF) ? 0.0f : base_sharp;
     if (sx_dg2_vk_init(&vk_comp, in_w, in_h, xess->output_width, xess->output_height, sharp)) {
@@ -504,89 +746,39 @@ int sx_video_pipeline_run(ScrcpySession *sess, XessContext *xess,
     }
     fflush(stdout);
 
-    int in_pipe[2], out_pipe[2], err_pipe[2];
-    if (pipe(in_pipe) != 0 || pipe(out_pipe) != 0 || pipe(err_pipe) != 0) {
+    pid_t ff_pid = -1;
+    int ff_stdin_fd = -1, ff_stdout_fd = -1, ff_stderr_fd = -1;
+    if (!spawn_ffmpeg(ff_path, in_w, in_h, is_hevc, &ff_pid, &ff_stdin_fd, &ff_stdout_fd, &ff_stderr_fd)) {
         sx_dg2_vk_shutdown(&vk_comp);
         dlclose(sdl.lib);
         return 1;
     }
-
-    pid_t ff_pid = fork();
-    if (ff_pid < 0) {
-        sx_dg2_vk_shutdown(&vk_comp);
-        dlclose(sdl.lib);
-        return 1;
-    }
-    if (ff_pid == 0) {
-        dup2(in_pipe[0], STDIN_FILENO);
-        dup2(out_pipe[1], STDOUT_FILENO);
-        dup2(err_pipe[1], STDERR_FILENO);
-        close(in_pipe[0]); close(in_pipe[1]);
-        close(out_pipe[0]); close(out_pipe[1]);
-        close(err_pipe[0]); close(err_pipe[1]);
-
-        char size_arg[32];
-        snprintf(size_arg, sizeof(size_arg), "%dx%d", in_w, in_h);
-        const char *fmt = is_hevc ? "hevc" : "h264";
-        /* Verified low-latency flags without -fflags +nobuffer (which drops raw H.264 frames in ffmpeg 4.x) */
-        execl(ff_path, ff_path,
-              "-loglevel", "warning",
-              "-threads", "1",
-              "-probesize", "32",
-              "-analyzeduration", "0",
-              "-fpsprobesize", "0",
-              "-flags", "low_delay",
-              "-f", fmt,
-              "-i", "pipe:0",
-              "-f", "rawvideo",
-              "-pix_fmt", "rgba",
-              "-s", size_arg,
-              "-flush_packets", "1",
-              "pipe:1",
-              (char *)NULL);
-        _exit(127);
-    }
-
-    close(in_pipe[0]);
-    close(out_pipe[1]);
-    close(err_pipe[1]);
-
-    int err_flags = fcntl(err_pipe[0], F_GETFL, 0);
-    if (err_flags >= 0) fcntl(err_pipe[0], F_SETFL, err_flags | O_NONBLOCK);
 
     int stdin_flags = fcntl(STDIN_FILENO, F_GETFL, 0);
     if (stdin_flags >= 0) fcntl(STDIN_FILENO, F_SETFL, stdin_flags | O_NONBLOCK);
 
     if (sdl.Init(SX_SDL_INIT_VIDEO) != 0) {
         fprintf(stderr, "[SDL2 error] SDL_Init fallo: %s\n", sdl.GetError ? sdl.GetError() : "");
-        close(in_pipe[1]);
-        close(out_pipe[0]);
-        close(err_pipe[0]);
-        kill(ff_pid, SIGTERM);
-        waitpid(ff_pid, NULL, 0);
+        close(ff_stdin_fd); close(ff_stdout_fd); close(ff_stderr_fd);
+        kill(ff_pid, SIGTERM); waitpid(ff_pid, NULL, 0);
         sx_dg2_vk_shutdown(&vk_comp);
         dlclose(sdl.lib);
         return 1;
     }
 
-    int win_w = xess->output_width;
-    int win_h = xess->output_height;
-    if (win_w > 1280) {
-        float r = 1280.0f / (float)win_w;
-        win_w = 1280;
-        win_h = (int)((float)win_h * r);
-    }
-    if (win_h > 900) {
-        float r = 900.0f / (float)win_h;
-        win_h = 900;
-        win_w = (int)((float)win_w * r);
+    /* Enable crisp hardware linear filtering instead of default nearest-neighbor aliasing */
+    if (sdl.SetHint) {
+        sdl.SetHint("SDL_RENDER_SCALE_QUALITY", "1");
     }
 
+    int win_w = 1280, win_h = 720;
+    compute_window_size_for_video(xess->output_width, xess->output_height, &win_w, &win_h);
+
     char title[512];
-    snprintf(title, sizeof(title), "scrcpy [%s] - %s (FG %dx)",
+    snprintf(title, sizeof(title), "scrcpy [%s] - %s (%dx%d -> %dx%d | FG %dx)",
              sess->device_name[0] ? sess->device_name : sess->serial,
-             vk_comp.initialized ? "Vulkan-DG2 Compute" : xess->backend_summary,
-             fg_mult);
+             vk_comp.initialized ? "Vulkan-DG2" : "CPU-C",
+             in_w, in_h, xess->output_width, xess->output_height, fg_mult);
 
     void *win = sdl.CreateWindow(title, SX_SDL_WINDOWPOS_CENTERED, SX_SDL_WINDOWPOS_CENTERED,
                                  win_w, win_h, SX_SDL_WINDOW_SHOWN | SX_SDL_WINDOW_RESIZABLE);
@@ -604,19 +796,14 @@ int sx_video_pipeline_run(ScrcpySession *sess, XessContext *xess,
         if (ren) sdl.DestroyRenderer(ren);
         if (win) sdl.DestroyWindow(win);
         sdl.Quit();
-        close(in_pipe[1]);
-        close(out_pipe[0]);
-        close(err_pipe[0]);
-        kill(ff_pid, SIGTERM);
-        waitpid(ff_pid, NULL, 0);
+        close(ff_stdin_fd); close(ff_stdout_fd); close(ff_stderr_fd);
+        kill(ff_pid, SIGTERM); waitpid(ff_pid, NULL, 0);
         sx_dg2_vk_shutdown(&vk_comp);
         dlclose(sdl.lib);
         return 1;
     }
 
-    if (sdl.SetRenderDrawColor) {
-        sdl.SetRenderDrawColor(ren, 18, 22, 30, 255);
-    }
+    if (sdl.SetRenderDrawColor) sdl.SetRenderDrawColor(ren, 8, 10, 14, 255);
     sdl.RenderClear(ren);
     sdl.RenderPresent(ren);
 
@@ -629,21 +816,27 @@ int sx_video_pipeline_run(ScrcpySession *sess, XessContext *xess,
     uint8_t *shared_frame = (uint8_t *)calloc(1, in_bytes);
 
     if (!prev_frame || !curr_frame || !mid_frame || !up_frame || !shared_frame) {
-        fprintf(stderr, "[Pipeline error] Sin memoria para buffers de cuadro (%zu + %zu bytes).\n",
-                in_bytes, out_bytes);
         free(shared_frame); free(up_frame); free(mid_frame); free(curr_frame); free(prev_frame);
         sdl.DestroyTexture(tex); sdl.DestroyRenderer(ren); sdl.DestroyWindow(win); sdl.Quit(); dlclose(sdl.lib);
-        close(in_pipe[1]); close(out_pipe[0]); close(err_pipe[0]);
+        close(ff_stdin_fd); close(ff_stdout_fd); close(ff_stderr_fd);
         kill(ff_pid, SIGTERM); waitpid(ff_pid, NULL, 0);
         sx_dg2_vk_shutdown(&vk_comp);
         return 1;
     }
 
-    SocketPumpArgs pump_args = {sess, in_pipe[1], 0, false};
+    SocketPumpArgs pump_args;
+    memset(&pump_args, 0, sizeof(pump_args));
+    pump_args.sess = sess;
+    pump_args.to_ffmpeg_fd = ff_stdin_fd;
+    pump_args.is_hevc = is_hevc;
+    pump_args.cur_w = in_w;
+    pump_args.cur_h = in_h;
+    pthread_mutex_init(&pump_args.cfg_lock, NULL);
+
     pthread_t pump_tid;
     pthread_create(&pump_tid, NULL, socket_to_ffmpeg_pump, &pump_args);
 
-    FrameReaderArgs reader_args = {out_pipe[0], in_bytes, shared_frame, PTHREAD_MUTEX_INITIALIZER, false, 0, false};
+    FrameReaderArgs reader_args = {ff_stdout_fd, in_bytes, shared_frame, PTHREAD_MUTEX_INITIALIZER, false, 0, false};
     pthread_t reader_tid;
     pthread_create(&reader_tid, NULL, ffmpeg_frame_reader, &reader_args);
 
@@ -653,14 +846,16 @@ int sx_video_pipeline_run(ScrcpySession *sess, XessContext *xess,
     uint64_t real_rendered = 0;
     uint64_t interp_rendered = 0;
 
-    /* Frame Generation pacer queue: up to 4 sub-frames (0.25, 0.50, 0.75, 1.00) */
     float sub_alphas[4] = {0};
     int sub_count = 0;
     int sub_idx = 0;
+    int eff_fg = fg_mult;
+    double pair_start_ms = 0.0;
     double next_sub_ms = 0.0;
     double sub_step_ms = 4.0;
     double last_real_ms = 0.0;
     double ema_interval_ms = 16.6;
+    double ema_render_ms = 2.0;
 
     SxOverlayDrawApi ov_api = {
         sdl.SetRenderDrawBlendMode,
@@ -681,8 +876,174 @@ int sx_video_pipeline_run(ScrcpySession *sess, XessContext *xess,
     uint8_t ev[64];
 
     while (!pump_args.stop && !reader_args.stop) {
+        /* 1. Handle real-time phone rotation / resolution change (e.g. entering CoDM landscape!) */
+        bool do_reconfig = false;
+        int new_w = 0, new_h = 0;
+        uint8_t *cfg_copy = NULL;
+        size_t cfg_len = 0;
+
+        pthread_mutex_lock(&pump_args.cfg_lock);
+        if (pump_args.pending_reconfig) {
+            do_reconfig = true;
+            new_w = pump_args.pending_w;
+            new_h = pump_args.pending_h;
+            if (pump_args.pending_cfg_pkt && pump_args.pending_cfg_len > 0) {
+                cfg_len = pump_args.pending_cfg_len;
+                cfg_copy = (uint8_t *)malloc(cfg_len);
+                if (cfg_copy) memcpy(cfg_copy, pump_args.pending_cfg_pkt, cfg_len);
+            }
+            pump_args.pending_reconfig = false;
+        }
+        pthread_mutex_unlock(&pump_args.cfg_lock);
+
+        if (pump_args.adb_dims_check) {
+            pump_args.adb_dims_check = false;
+            int dw = 0, dh = 0;
+            if (sx_scrcpy_query_display_dims(sess, &dw, &dh)) {
+                if ((dw > dh) != (in_w > in_h)) {
+                    /* Match aspect while keeping scrcpy's video scale if max_size capped it */
+                    int rw = in_h;
+                    int rh = in_w;
+                    printf("[Pipeline] Rotacion detectada via ADB (%dx%d -> %dx%d fallback).\n",
+                           in_w, in_h, rw, rh);
+                    fflush(stdout);
+                    pthread_mutex_lock(&pump_args.cfg_lock);
+                    if (!pump_args.pending_reconfig) {
+                        pump_args.pending_w = rw;
+                        pump_args.pending_h = rh;
+                        pump_args.pending_cfg_len = 0;
+                        pump_args.pending_reconfig = true;
+                        pump_args.pause_for_reconfig = true;
+                    }
+                    pthread_mutex_unlock(&pump_args.cfg_lock);
+                }
+            }
+        }
+
+        if (do_reconfig) {
+            printf("[Pipeline] Rotacion/resolucion detectada: %dx%d -> %dx%d (reconfigurando video, Vulkan y mapeo...)\n",
+                   in_w, in_h, new_w, new_h);
+            fflush(stdout);
+
+            /* Release EVERY held touch/DPAD/AIM pointer cleanly BEFORE swapping coordinates */
+            sx_keymap_release_all(km, sess);
+            if (mouse_down) {
+                sx_scrcpy_send_touch(sess, AMOTION_EVENT_ACTION_UP, 1, 0, 0, 0);
+                mouse_down = false;
+            }
+            if (sdl.SetRelativeMouseMode) sdl.SetRelativeMouseMode(0);
+
+            /* Stop old decoder & thread cleanly */
+            reader_args.stop = true;
+            pthread_mutex_lock(&pump_args.cfg_lock);
+            if (pump_args.to_ffmpeg_fd >= 0) {
+                close(pump_args.to_ffmpeg_fd);
+                pump_args.to_ffmpeg_fd = -1;
+            }
+            pthread_mutex_unlock(&pump_args.cfg_lock);
+            close(ff_stdout_fd);
+            close(ff_stderr_fd);
+            kill(ff_pid, SIGTERM);
+            waitpid(ff_pid, NULL, 0);
+            pthread_join(reader_tid, NULL);
+
+            /* Update live scrcpy/ADB touch dimensions IMMEDIATELY */
+            in_w = new_w;
+            in_h = new_h;
+            sess->screen_w = (uint16_t)in_w;
+            sess->screen_h = (uint16_t)in_h;
+
+            /* Recompute XeSS output resolution & re-init Vulkan DG2 compute */
+            XessContext new_xess;
+            sx_xess_init(&new_xess, NULL, in_w, in_h, xess->preset, xess->frame_gen_enabled);
+            xess->input_width = in_w;
+            xess->input_height = in_h;
+            xess->output_width = new_xess.output_width;
+            xess->output_height = new_xess.output_height;
+
+            sx_dg2_vk_shutdown(&vk_comp);
+            if (sx_dg2_vk_init(&vk_comp, in_w, in_h, xess->output_width, xess->output_height, sharp)) {
+                printf("[Vulkan-DG2] Reconfigurado: %dx%d -> %dx%d (%s)\n",
+                       in_w, in_h, xess->output_width, xess->output_height, vk_comp.device_name);
+            } else {
+                printf("[Vulkan-DG2] Respaldo CPU C tras rotacion (%dx%d -> %dx%d)\n",
+                       in_w, in_h, xess->output_width, xess->output_height);
+            }
+            fflush(stdout);
+
+            /* Reallocate frame buffers for new dimensions */
+            in_bytes = (size_t)in_w * (size_t)in_h * 4;
+            out_bytes = (size_t)xess->output_width * (size_t)xess->output_height * 4;
+            prev_frame = (uint8_t *)realloc(prev_frame, in_bytes);
+            curr_frame = (uint8_t *)realloc(curr_frame, in_bytes);
+            mid_frame = (uint8_t *)realloc(mid_frame, in_bytes);
+            up_frame = (uint8_t *)realloc(up_frame, out_bytes);
+            shared_frame = (uint8_t *)realloc(shared_frame, in_bytes);
+            if (!prev_frame || !curr_frame || !mid_frame || !up_frame || !shared_frame) {
+                free(cfg_copy);
+                pump_args.stop = true;
+                break;
+            }
+            memset(prev_frame, 0, in_bytes);
+            memset(curr_frame, 0, in_bytes);
+            memset(shared_frame, 0, in_bytes);
+
+            /* Recreate SDL2 texture & auto-resize window to match new orientation/aspect ratio */
+            if (tex) sdl.DestroyTexture(tex);
+            tex = sdl.CreateTexture(ren, SX_SDL_PIXELFORMAT_ABGR8888, SX_SDL_TEXTUREACCESS_STREAMING,
+                                    xess->output_width, xess->output_height);
+            compute_window_size_for_video(xess->output_width, xess->output_height, &win_w, &win_h);
+            if (sdl.SetWindowSize) sdl.SetWindowSize(win, win_w, win_h);
+            snprintf(title, sizeof(title), "scrcpy [%s] - %s (%dx%d -> %dx%d | FG %dx)",
+                     sess->device_name[0] ? sess->device_name : sess->serial,
+                     vk_comp.initialized ? "Vulkan-DG2" : "CPU-C",
+                     in_w, in_h, xess->output_width, xess->output_height, fg_mult);
+            if (sdl.SetWindowTitle) sdl.SetWindowTitle(win, title);
+
+            /* Spawn new ffmpeg matched EXACTLY to the rotated dimensions */
+            if (!spawn_ffmpeg(ff_path, in_w, in_h, is_hevc, &ff_pid, &ff_stdin_fd, &ff_stdout_fd, &ff_stderr_fd)) {
+                free(cfg_copy);
+                pump_args.stop = true;
+                break;
+            }
+            if (cfg_copy && cfg_len > 0) {
+                write_all_fd(ff_stdin_fd, cfg_copy, cfg_len);
+            }
+            free(cfg_copy);
+
+            reader_args.from_ffmpeg_fd = ff_stdout_fd;
+            reader_args.frame_bytes = in_bytes;
+            reader_args.shared_frame = shared_frame;
+            reader_args.has_new_frame = false;
+            reader_args.stop = false;
+            pthread_create(&reader_tid, NULL, ffmpeg_frame_reader, &reader_args);
+
+            has_prev = false;
+            sub_count = 0;
+            sub_idx = 0;
+            last_real_ms = 0.0;
+
+            pthread_mutex_lock(&pump_args.cfg_lock);
+            pump_args.to_ffmpeg_fd = ff_stdin_fd;
+            pump_args.cur_w = in_w;
+            pump_args.cur_h = in_h;
+            pump_args.pause_for_reconfig = false;
+            pthread_mutex_unlock(&pump_args.cfg_lock);
+
+            char tmsg[96];
+            if (in_w > in_h && km->count > 0) {
+                snprintf(tmsg, sizeof(tmsg), "CODM %dx%d - %d TECLAS (TAB: AIM/LMB/RMB)", in_w, in_h, km->count);
+            } else if (in_w > in_h) {
+                snprintf(tmsg, sizeof(tmsg), "ROTACION %dx%d - SIN TECLAS (F2 / PRESET CODM)", in_w, in_h);
+            } else {
+                snprintf(tmsg, sizeof(tmsg), "ROTACION %dx%d - MAPEO ACTUALIZADO", in_w, in_h);
+            }
+            overlay_toast(&ov, tmsg);
+            overlay_dirty = true;
+        }
+
         check_stdin_commands(km, sess, &ov, &sdl, keymap_path, in_w, in_h, &overlay_dirty, &pump_args.stop);
-        drain_fd_logs(err_pipe[0], "ffmpeg");
+        drain_fd_logs(ff_stderr_fd, "ffmpeg");
         sx_scrcpy_drain_server_logs(sess);
         sx_adb_pipe_drain_logs(&sess->adb_pipe);
         if (sess->scrcpy_inject_denied && !ov.inject_blocked) {
@@ -696,6 +1057,17 @@ int sx_video_pipeline_run(ScrcpySession *sess, XessContext *xess,
             if (ev_type == SX_SDL_QUIT) {
                 pump_args.stop = true;
                 break;
+            } else if (ev_type == SX_SDL_WINDOWEVENT) {
+                uint8_t wev = ev[12];
+                if (wev == SX_SDL_WINDOWEVENT_FOCUS_LOST) {
+                    sx_keymap_release_all(km, sess);
+                    if (mouse_down) {
+                        sx_scrcpy_send_touch(sess, AMOTION_EVENT_ACTION_UP, 1, 0, 0, 0);
+                        mouse_down = false;
+                    }
+                    if (sdl.SetRelativeMouseMode) sdl.SetRelativeMouseMode(0);
+                    overlay_dirty = true;
+                }
             } else if (ev_type == SX_SDL_KEYDOWN || ev_type == SX_SDL_KEYUP) {
                 uint8_t repeat = ev[13];
                 if (repeat) continue;
@@ -704,7 +1076,6 @@ int sx_video_pipeline_run(ScrcpySession *sess, XessContext *xess,
                 char kname[32];
                 normalize_sdl_key(sdl.GetKeyName(sym), kname, sizeof(kname));
 
-                /* Global overlay hotkeys (on key down) */
                 if (is_down && strcasecmp(kname, "F1") == 0) {
                     ov.show_overlay = !ov.show_overlay;
                     overlay_dirty = true;
@@ -720,8 +1091,11 @@ int sx_video_pipeline_run(ScrcpySession *sess, XessContext *xess,
                         ov.resizing_dpad = false;
                         save_keymap_and_notify(km, keymap_path, in_w, in_h, &ov);
                     } else {
-                        sx_keymap_reset_runtime(km);
-                        mouse_down = false;
+                        sx_keymap_release_all(km, sess);
+                        if (mouse_down) {
+                            sx_scrcpy_send_touch(sess, AMOTION_EVENT_ACTION_UP, 1, 0, 0, 0);
+                            mouse_down = false;
+                        }
                         if (sdl.SetRelativeMouseMode) sdl.SetRelativeMouseMode(0);
                         ov.show_overlay = true;
                         ov.edit_mode = true;
@@ -734,17 +1108,18 @@ int sx_video_pipeline_run(ScrcpySession *sess, XessContext *xess,
                     continue;
                 }
 
-                /* Edit mode keyboard controls */
                 if (ov.edit_mode) {
                     if (!is_down) continue;
                     int cw = win_w, ch = win_h;
                     sdl.GetWindowSize(win, &cw, &ch);
-                    int cur_x = cw / 2, cur_y = ch / 2;
+                    SxSdlRect vp;
+                    compute_video_viewport(cw, ch, xess->output_width, xess->output_height, &vp);
+                    int cur_x = vp.x + vp.w / 2, cur_y = vp.y + vp.h / 2;
                     if (sdl.GetMouseState) sdl.GetMouseState(&cur_x, &cur_y);
-                    float cnx = (cw > 0) ? ((float)cur_x / (float)cw) : 0.5f;
-                    float cny = (ch > 0) ? ((float)cur_y / (float)ch) : 0.5f;
+                    float cnx = 0.5f, cny = 0.5f;
+                    window_to_norm_vp(cur_x, cur_y, &vp, &cnx, &cny);
                     if (cnx < 0.02f) cnx = 0.02f; else if (cnx > 0.98f) cnx = 0.98f;
-                    if (cny < 0.08f) cny = 0.08f; else if (cny > 0.98f) cny = 0.98f;
+                    if (cny < 0.04f) cny = 0.04f; else if (cny > 0.98f) cny = 0.98f;
 
                     if (ov.waiting_for_key) {
                         if (strcasecmp(kname, "Escape") == 0) {
@@ -819,11 +1194,25 @@ int sx_video_pipeline_run(ScrcpySession *sess, XessContext *xess,
                 }
 
                 /* Play mode keyboard dispatch */
+                if (is_down && strcasecmp(kname, "Escape") == 0 && km->aim_engaged) {
+                    sx_keymap_release_all(km, sess);
+                    if (sdl.SetRelativeMouseMode) sdl.SetRelativeMouseMode(0);
+                    printf("[Keymap] AIM desactivado con ESC.\n");
+                    fflush(stdout);
+                    overlay_dirty = true;
+                    continue;
+                }
                 bool prev_aim = km->aim_engaged;
                 sx_keymap_handle_key(km, sess, kname, is_down);
                 overlay_dirty = true;
-                if (km->aim_engaged != prev_aim && sdl.SetRelativeMouseMode) {
-                    sdl.SetRelativeMouseMode(km->aim_engaged ? 1 : 0);
+                if (km->aim_engaged != prev_aim) {
+                    if (sdl.SetRelativeMouseMode) {
+                        sdl.SetRelativeMouseMode(km->aim_engaged ? 1 : 0);
+                    }
+                    printf("[Keymap] AIM %s (%dx%d).\n",
+                           km->aim_engaged ? "ACTIVO (LMB/RMB/mouse 360)" : "DESACTIVADO",
+                           in_w, in_h);
+                    fflush(stdout);
                 }
             } else if (ev_type == SX_SDL_MOUSEMOTION) {
                 uint32_t mstate = *(uint32_t *)(ev + 16);
@@ -833,10 +1222,10 @@ int sx_video_pipeline_run(ScrcpySession *sess, XessContext *xess,
                 int32_t dy = *(int32_t *)(ev + 32);
                 int cw = win_w, ch = win_h;
                 sdl.GetWindowSize(win, &cw, &ch);
-                float nx = (cw > 0) ? ((float)mx / (float)cw) : 0.5f;
-                float ny = (ch > 0) ? ((float)my / (float)ch) : 0.5f;
-                if (nx < 0.0f) nx = 0.0f; else if (nx > 1.0f) nx = 1.0f;
-                if (ny < 0.0f) ny = 0.0f; else if (ny > 1.0f) ny = 1.0f;
+                SxSdlRect vp;
+                compute_video_viewport(cw, ch, xess->output_width, xess->output_height, &vp);
+                float nx = 0.5f, ny = 0.5f;
+                window_to_norm_vp(mx, my, &vp, &nx, &ny);
 
                 if (ov.edit_mode) {
                     if (ov.resizing_dpad && ov.selected_idx >= 0 && ov.selected_idx < km->count &&
@@ -846,12 +1235,12 @@ int sx_video_pipeline_run(ScrcpySession *sess, XessContext *xess,
                             save_keymap_and_notify(km, keymap_path, in_w, in_h, &ov);
                         } else {
                             KeyBinding *b = &km->bindings[ov.selected_idx];
-                            float bcx = b->nx * (float)cw;
-                            float bcy = b->ny * (float)ch;
+                            float bcx = (float)vp.x + b->nx * (float)vp.w;
+                            float bcy = (float)vp.y + b->ny * (float)vp.h;
                             float dpx = (float)mx - bcx;
                             float dpy = (float)my - bcy;
                             float dist = sqrtf(dpx * dpx + dpy * dpy);
-                            float min_dim = (cw < ch) ? (float)cw : (float)ch;
+                            float min_dim = (vp.w < vp.h) ? (float)vp.w : (float)vp.h;
                             float nr = (min_dim > 1.0f) ? (dist / min_dim) : 0.11f;
                             if (nr < 0.06f) nr = 0.06f;
                             if (nr > 0.28f) nr = 0.28f;
@@ -866,7 +1255,7 @@ int sx_video_pipeline_run(ScrcpySession *sess, XessContext *xess,
                             save_keymap_and_notify(km, keymap_path, in_w, in_h, &ov);
                         } else {
                             float cx = nx < 0.02f ? 0.02f : (nx > 0.98f ? 0.98f : nx);
-                            float cy = ny < 0.08f ? 0.08f : (ny > 0.98f ? 0.98f : ny);
+                            float cy = ny < 0.04f ? 0.04f : (ny > 0.98f ? 0.98f : ny);
                             km->bindings[ov.drag_idx].nx = cx;
                             km->bindings[ov.drag_idx].ny = cy;
                         }
@@ -878,15 +1267,12 @@ int sx_video_pipeline_run(ScrcpySession *sess, XessContext *xess,
                 if (km->aim_engaged) {
                     sx_keymap_handle_mouse_delta(km, sess, (float)dx, (float)dy);
                 } else if (mouse_down) {
+                    int32_t px = (int32_t)(nx * (float)(in_w > 1 ? in_w - 1 : 0));
+                    int32_t py = (int32_t)(ny * (float)(in_h > 1 ? in_h - 1 : 0));
                     if ((mstate & 1u) == 0) {
-                        /* Safety net: release stuck touch if button-up happened outside window */
-                        int32_t px = (int32_t)(nx * (float)(in_w > 1 ? in_w - 1 : 0));
-                        int32_t py = (int32_t)(ny * (float)(in_h > 1 ? in_h - 1 : 0));
                         mouse_down = false;
                         sx_scrcpy_send_touch(sess, AMOTION_EVENT_ACTION_UP, 1, px, py, 0);
                     } else {
-                        int32_t px = (int32_t)(nx * (float)(in_w > 1 ? in_w - 1 : 0));
-                        int32_t py = (int32_t)(ny * (float)(in_h > 1 ? in_h - 1 : 0));
                         sx_scrcpy_send_touch(sess, AMOTION_EVENT_ACTION_MOVE, 1, px, py, 0xffff);
                         ov.has_ripple = true;
                         ov.ripple_nx = nx;
@@ -922,16 +1308,16 @@ int sx_video_pipeline_run(ScrcpySession *sess, XessContext *xess,
                 int32_t my = *(int32_t *)(ev + 24);
                 int cw = win_w, ch = win_h;
                 sdl.GetWindowSize(win, &cw, &ch);
-                float nx = (cw > 0) ? ((float)mx / (float)cw) : 0.5f;
-                float ny = (ch > 0) ? ((float)my / (float)ch) : 0.5f;
-                if (nx < 0.0f) nx = 0.0f; else if (nx > 1.0f) nx = 1.0f;
-                if (ny < 0.0f) ny = 0.0f; else if (ny > 1.0f) ny = 1.0f;
+                SxSdlRect vp;
+                compute_video_viewport(cw, ch, xess->output_width, xess->output_height, &vp);
+                float nx = 0.5f, ny = 0.5f;
+                window_to_norm_vp(mx, my, &vp, &nx, &ny);
+
                 float cnx = (nx < 0.02f) ? 0.02f : (nx > 0.98f ? 0.98f : nx);
-                float cny = (ny < 0.08f) ? 0.08f : (ny > 0.98f ? 0.98f : ny);
+                float cny = (ny < 0.04f) ? 0.04f : (ny > 0.98f ? 0.98f : ny);
                 const char *mname = sdl_button_to_name(btn);
 
                 if (ov.edit_mode) {
-                    /* Floating toolbar clicks always take priority */
                     if (btn == 1 && down) {
                         SxToolbarBtn tb = sx_overlay_hit_toolbar(mx, my, cw, ch);
                         if (tb != TB_NONE) {
@@ -972,7 +1358,6 @@ int sx_video_pipeline_run(ScrcpySession *sess, XessContext *xess,
                         }
                     }
 
-                    /* While waiting for a key/mouse button, bind mouse buttons immediately */
                     if (ov.waiting_for_key && down && mname) {
                         const char *def_lbl = (strcmp(mname, "LMB") == 0) ? "Disparo"
                                             : (strcmp(mname, "RMB") == 0) ? "Apuntar" : mname;
@@ -1002,8 +1387,7 @@ int sx_video_pipeline_run(ScrcpySession *sess, XessContext *xess,
                     if (btn == 1) {
                         if (down) {
                             if (my <= 34) continue;
-                            /* Check red X delete button on selected badge */
-                            if (sx_overlay_hit_delete_badge(km, ov.selected_idx, mx, my, cw, ch)) {
+                            if (sx_overlay_hit_delete_badge(km, ov.selected_idx, mx, my, &vp)) {
                                 if (sx_keymap_remove_binding(km, ov.selected_idx)) {
                                     ov.selected_idx = -1;
                                     save_keymap_and_notify(km, keymap_path, in_w, in_h, &ov);
@@ -1012,14 +1396,12 @@ int sx_video_pipeline_run(ScrcpySession *sess, XessContext *xess,
                                 overlay_dirty = true;
                                 continue;
                             }
-                            /* Check golden resize handle on selected WASD joystick */
-                            if (sx_overlay_hit_dpad_resize(km, ov.selected_idx, mx, my, cw, ch)) {
+                            if (sx_overlay_hit_dpad_resize(km, ov.selected_idx, mx, my, &vp)) {
                                 ov.resizing_dpad = true;
                                 ov.drag_idx = -1;
                                 overlay_dirty = true;
                                 continue;
                             }
-                            /* Active toolbar placement tools */
                             if (ov.edit_tool == EDIT_TOOL_PLACE_FIRE) {
                                 ov.selected_idx = sx_keymap_add_binding(km, BIND_TAP, "LMB", "Disparo", cnx, cny);
                                 ov.edit_tool = EDIT_TOOL_AUTO;
@@ -1057,8 +1439,7 @@ int sx_video_pipeline_run(ScrcpySession *sess, XessContext *xess,
                                 continue;
                             }
 
-                            /* AUTO mode: drag existing, double-click rebind, click empty -> drop ? & wait */
-                            int hit = sx_overlay_hit_test(km, mx, my, cw, ch);
+                            int hit = sx_overlay_hit_test(km, mx, my, &vp);
                             double t_click = now_ms();
                             if (hit >= 0) {
                                 if (hit == ov.last_click_idx && (t_click - ov.last_click_ms) <= 350.0 &&
@@ -1146,7 +1527,7 @@ int sx_video_pipeline_run(ScrcpySession *sess, XessContext *xess,
 
         double t_now = now_ms();
 
-        /* Check if a new decoded real frame is ready from ffmpeg */
+        /* 2. Check for newest decoded real frame (latest-frame-wins -> zero stale backlog!) */
         bool got_new = false;
         pthread_mutex_lock(&reader_args.lock);
         if (reader_args.has_new_frame) {
@@ -1161,20 +1542,17 @@ int sx_video_pipeline_run(ScrcpySession *sess, XessContext *xess,
         }
         pthread_mutex_unlock(&reader_args.lock);
 
-        /* Frame-level scene-cut flag computed once when a new real frame arrives */
         if (got_new) {
             cur_scene_cut = has_prev && detect_scene_cut(prev_frame, curr_frame, in_w, in_h, cut_thresh);
 
-            /* Update smoothed frame arrival interval for FG pacing (clamped 16..80ms) */
             if (last_real_ms > 0.0) {
                 double dt = t_now - last_real_ms;
-                if (dt >= 8.0 && dt <= 100.0) {
+                if (dt >= 6.0 && dt <= 120.0) {
                     ema_interval_ms = ema_interval_ms * 0.7 + dt * 0.3;
                 }
             }
             last_real_ms = t_now;
 
-            /* Upload real frame ONCE into GPU ping-pong slot */
             if (vk_comp.initialized) {
                 if (!sx_dg2_vk_upload_frame(&vk_comp, curr_frame)) {
                     fprintf(stderr, "[Vulkan-DG2] Upload fallo; usando respaldo CPU C.\n");
@@ -1183,34 +1561,43 @@ int sx_video_pipeline_run(ScrcpySession *sess, XessContext *xess,
                 }
             }
 
-            if (has_prev && fg_mult == 4) {
-                sub_alphas[0] = 0.25f;
-                sub_alphas[1] = 0.50f;
-                sub_alphas[2] = 0.75f;
-                sub_alphas[3] = 1.00f;
+            /* Adaptive Frame-Gen budget: drop from 4x->2x->1x automatically if GPU/CPU can't keep up */
+            eff_fg = 1;
+            if (has_prev && fg_mult >= 2 && !cur_scene_cut) {
+                if (fg_mult == 4 && (real_rendered < 3 || ema_render_ms * 3.8 <= ema_interval_ms * 1.15)) {
+                    eff_fg = 4;
+                } else if (real_rendered < 3 || ema_render_ms * 1.9 <= ema_interval_ms * 1.15) {
+                    eff_fg = 2;
+                }
+            }
+
+            if (eff_fg == 4) {
+                sub_alphas[0] = 0.25f; sub_alphas[1] = 0.50f;
+                sub_alphas[2] = 0.75f; sub_alphas[3] = 1.00f;
                 sub_count = 4;
-            } else if (has_prev && fg_mult == 2) {
-                sub_alphas[0] = 0.50f;
-                sub_alphas[1] = 1.00f;
+            } else if (eff_fg == 2) {
+                sub_alphas[0] = 0.50f; sub_alphas[1] = 1.00f;
                 sub_count = 2;
             } else {
                 sub_alphas[0] = 1.00f;
                 sub_count = 1;
             }
             sub_idx = 0;
+            pair_start_ms = t_now;
             sub_step_ms = ema_interval_ms / (double)sub_count;
             if (sub_step_ms < 2.0) sub_step_ms = 2.0;
-            if (sub_step_ms > 20.0) sub_step_ms = 20.0;
+            if (sub_step_ms > 18.0) sub_step_ms = 18.0;
             next_sub_ms = t_now;
         }
 
-        /* Emit next paced sub-frame (interpolated 0.25/0.50/0.75 or real 1.00) */
+        /* 3. Emit next sub-frame (or immediately jump ahead when a fresher real frame is waiting) */
         if (sub_idx < sub_count && t_now >= next_sub_ms) {
             float alpha = sub_alphas[sub_idx];
             bool is_real = (alpha >= 0.999f);
             bool used_vk = false;
             uint32_t cur_fg_flags = fg_base_flags | (cur_scene_cut ? 4u : 0u);
 
+            double t_ren0 = now_ms();
             if (vk_comp.initialized) {
                 if (is_real) {
                     used_vk = sx_dg2_vk_upscale_current(&vk_comp, up_frame);
@@ -1235,27 +1622,29 @@ int sx_video_pipeline_run(ScrcpySession *sess, XessContext *xess,
                 }
             }
 
-            /* Diagnostic check on real Frame 1 & Frame 2 */
             if (is_real && real_rendered < 2) {
                 int in_nb = 0, out_nb = 0;
                 sample_nonblack(curr_frame, in_w, in_h, up_frame, xess->output_width, xess->output_height,
                                 &in_nb, &out_nb);
-                printf("[Diag] Frame %llu: in_nonblack=%d/32, out_nonblack=%d/32 (used_vk=%d, fg=%dx, pkts=%llu)\n",
+                printf("[Diag] Frame %llu: in_nonblack=%d/32, out_nonblack=%d/32 (used_vk=%d, fg=%dx, %dx%d->%dx%d)\n",
                        (unsigned long long)(real_rendered + 1), in_nb, out_nb,
-                       used_vk ? 1 : 0, fg_mult, (unsigned long long)pump_args.packet_count);
+                       used_vk ? 1 : 0, eff_fg, in_w, in_h, xess->output_width, xess->output_height);
                 fflush(stdout);
                 if (used_vk && in_nb > 0 && out_nb == 0) {
-                    printf("[Vulkan-DG2] Salida GPU nula detectada; cambiando a pipeline CPU C CAS.\n");
-                    fflush(stdout);
                     sx_dg2_vk_shutdown(&vk_comp);
                     sx_xess_upscale_rgba(xess, curr_frame, up_frame);
                     used_vk = false;
                 }
             }
 
-            present_rgba(&sdl, win, ren, tex, up_frame, xess->output_width, true,
+            present_rgba(&sdl, win, ren, tex, up_frame, xess->output_width, xess->output_height, true,
                          &ov_api, km, &ov, win_w, win_h, t_now, real_rendered < 2);
             overlay_dirty = false;
+
+            double dt_ren = now_ms() - t_ren0;
+            if (dt_ren >= 0.1 && dt_ren < 200.0) {
+                ema_render_ms = ema_render_ms * 0.75 + dt_ren * 0.25;
+            }
 
             if (is_real) {
                 real_rendered++;
@@ -1272,10 +1661,10 @@ int sx_video_pipeline_run(ScrcpySession *sess, XessContext *xess,
             }
 
             sub_idx++;
-            next_sub_ms = now_ms() + sub_step_ms;
+            next_sub_ms = pair_start_ms + (double)sub_idx * sub_step_ms;
         } else {
             if (real_rendered > 0 && (overlay_dirty || (ov.has_ripple && t_now < ov.ripple_until_ms))) {
-                present_rgba(&sdl, win, ren, tex, NULL, xess->output_width, false,
+                present_rgba(&sdl, win, ren, tex, NULL, xess->output_width, xess->output_height, false,
                              &ov_api, km, &ov, win_w, win_h, t_now, false);
                 overlay_dirty = false;
             }
@@ -1287,21 +1676,18 @@ int sx_video_pipeline_run(ScrcpySession *sess, XessContext *xess,
                 sdl.RenderClear(ren);
                 sdl.RenderPresent(ren);
             }
-            struct timespec ts = {0, 1500000}; /* 1.5ms responsive sleep for smooth 4x FG pacing */
+            struct timespec ts = {0, 1000000}; /* 1ms sleep for ultra-low input & FG jitter */
             nanosleep(&ts, NULL);
         }
 
-        /* Periodic live FPS & continuity stats every 2 seconds */
         if (real_rendered > 0 && (t_now - stats_start_ms) >= 2000.0) {
             double secs = (t_now - stats_start_ms) / 1000.0;
             double fps_real = (double)(real_rendered - stats_real_base) / secs;
             double fps_disp = (double)((real_rendered - stats_real_base) + (interp_rendered - stats_interp_base)) / secs;
-            printf("[Pipeline] FPS real=%.1f | FPS mostrado=%.1f | real=%llu interp=%llu pkts=%llu (%s FG %dx)\n",
-                   fps_real, fps_disp,
-                   (unsigned long long)real_rendered,
-                   (unsigned long long)interp_rendered,
-                   (unsigned long long)pump_args.packet_count,
-                   vk_comp.initialized ? "Vulkan-DG2" : "CPU-C", fg_mult);
+            printf("[Pipeline] FPS real=%.1f | FPS mostrado=%.1f | render=%.1fms | FG=%dx (cfg %dx) | %dx%d->%dx%d (%s)\n",
+                   fps_real, fps_disp, ema_render_ms, eff_fg, fg_mult,
+                   in_w, in_h, xess->output_width, xess->output_height,
+                   vk_comp.initialized ? "Vulkan-DG2" : "CPU-C");
             fflush(stdout);
             stats_start_ms = t_now;
             stats_real_base = real_rendered;
@@ -1309,14 +1695,24 @@ int sx_video_pipeline_run(ScrcpySession *sess, XessContext *xess,
         }
     }
 
+    sx_keymap_release_all(km, sess);
+    if (mouse_down) {
+        sx_scrcpy_send_touch(sess, AMOTION_EVENT_ACTION_UP, 1, 0, 0, 0);
+        mouse_down = false;
+    }
+    if (sdl.SetRelativeMouseMode) sdl.SetRelativeMouseMode(0);
+
     pump_args.stop = true;
+    pump_args.pause_for_reconfig = false;
     reader_args.stop = true;
     shutdown(sess->video_fd, SHUT_RDWR);
-    close(out_pipe[0]);
-    close(err_pipe[0]);
+    if (ff_stdout_fd >= 0) close(ff_stdout_fd);
+    if (ff_stderr_fd >= 0) close(ff_stderr_fd);
     pthread_join(pump_tid, NULL);
     pthread_join(reader_tid, NULL);
     pthread_mutex_destroy(&reader_args.lock);
+    pthread_mutex_destroy(&pump_args.cfg_lock);
+    free(pump_args.pending_cfg_pkt);
 
     free(shared_frame);
     free(up_frame);
@@ -1324,15 +1720,17 @@ int sx_video_pipeline_run(ScrcpySession *sess, XessContext *xess,
     free(curr_frame);
     free(prev_frame);
 
-    sdl.DestroyTexture(tex);
-    sdl.DestroyRenderer(ren);
-    sdl.DestroyWindow(win);
+    if (tex) sdl.DestroyTexture(tex);
+    if (ren) sdl.DestroyRenderer(ren);
+    if (win) sdl.DestroyWindow(win);
     sdl.Quit();
     dlclose(sdl.lib);
 
     sx_dg2_vk_shutdown(&vk_comp);
 
-    kill(ff_pid, SIGTERM);
-    waitpid(ff_pid, NULL, 0);
+    if (ff_pid > 0) {
+        kill(ff_pid, SIGTERM);
+        waitpid(ff_pid, NULL, 0);
+    }
     return 0;
 }

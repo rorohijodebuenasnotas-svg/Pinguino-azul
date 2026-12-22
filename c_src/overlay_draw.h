@@ -61,12 +61,12 @@ typedef struct {
 } SxOverlayState;
 
 void sx_overlay_init(SxOverlayState *st);
-int sx_overlay_hit_test(const KeymapState *km, int mx, int my, int cw, int ch);
-bool sx_overlay_hit_delete_badge(const KeymapState *km, int sel_idx, int mx, int my, int cw, int ch);
-bool sx_overlay_hit_dpad_resize(const KeymapState *km, int sel_idx, int mx, int my, int cw, int ch);
+int sx_overlay_hit_test(const KeymapState *km, int mx, int my, const SxSdlRect *vp);
+bool sx_overlay_hit_delete_badge(const KeymapState *km, int sel_idx, int mx, int my, const SxSdlRect *vp);
+bool sx_overlay_hit_dpad_resize(const KeymapState *km, int sel_idx, int mx, int my, const SxSdlRect *vp);
 SxToolbarBtn sx_overlay_hit_toolbar(int mx, int my, int cw, int ch);
 void sx_overlay_render(const SxOverlayDrawApi *api, void *ren,
                        const KeymapState *km, const SxOverlayState *st,
-                       int cw, int ch, double now_ms);
+                       int cw, int ch, const SxSdlRect *vp, double now_ms);
 
 #endif

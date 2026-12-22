@@ -140,7 +140,10 @@ void sx_scrcpy_drain_server_logs(ScrcpySession *sess) {
         if (!sess->scrcpy_inject_denied &&
             (strstr(buf, "INJECT_EVENTS") != NULL ||
              strstr(buf, "Security settings") != NULL ||
-             strstr(buf, "Injecting input") != NULL)) {
+             strstr(buf, "SecurityException") != NULL ||
+             strstr(buf, "Injecting input") != NULL ||
+             strstr(buf, "Could not inject") != NULL ||
+             strstr(buf, "permission denied") != NULL)) {
             sess->scrcpy_inject_denied = true;
             fprintf(stderr,
                     "[AVISO Xiaomi/HyperOS] El celular RECHAZO el toque via scrcpy (falta permiso INJECT_EVENTS).\n"
@@ -149,6 +152,31 @@ void sx_scrcpy_drain_server_logs(ScrcpySession *sess) {
         }
         fflush(stderr);
     }
+}
+
+bool sx_scrcpy_query_display_dims(const ScrcpySession *sess, int *out_w, int *out_h) {
+    if (!sess || !sess->adb_bin[0] || !sess->serial[0] || !out_w || !out_h) return false;
+    char cmd[SX_MAX_PATH * 2];
+    snprintf(cmd, sizeof(cmd), "\"%s\" -s \"%s\" shell dumpsys window displays 2>/dev/null",
+             sess->adb_bin, sess->serial);
+    FILE *fp = popen(cmd, "r");
+    if (!fp) return false;
+    char buf[8192];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+    buf[n] = '\0';
+    pclose(fp);
+
+    /* Prefer cur=WxH (actual oriented logical display), fallback to app=WxH */
+    const char *p = strstr(buf, "cur=");
+    if (!p) p = strstr(buf, "app=");
+    if (!p) return false;
+    int w = 0, h = 0;
+    if (sscanf(p + 4, "%dx%d", &w, &h) == 2 && w >= 100 && h >= 100 && w <= 8192 && h <= 8192) {
+        *out_w = w & ~1;
+        *out_h = h & ~1;
+        return true;
+    }
+    return false;
 }
 
 bool sx_scrcpy_test_adb_touch(const char *adb_bin, const char *serial, char *out_msg, size_t msg_size) {
@@ -193,6 +221,12 @@ bool sx_scrcpy_send_touch(ScrcpySession *sess, uint8_t action, uint64_t pointer_
     if (x < 0) x = 0; else if (x > max_x) x = max_x;
     if (y < 0) y = 0; else if (y > max_y) y = max_y;
 
+    if (sess->screen_w != sess->last_touch_w || sess->screen_h != sess->last_touch_h) {
+        sess->last_touch_w = sess->screen_w;
+        sess->last_touch_h = sess->screen_h;
+        sess->rot_touch_logs = 0;
+    }
+
     bool try_scrcpy = (sess->control_mode != 2) && (sess->control_fd >= 0) && !sess->scrcpy_inject_denied;
     if (try_scrcpy) {
         uint8_t pkt[32];
@@ -201,8 +235,12 @@ bool sx_scrcpy_send_touch(ScrcpySession *sess, uint8_t action, uint64_t pointer_
                                               pressure, 0, 0);
         if (len == 32 && send_all(sess->control_fd, pkt, len)) {
             sess->touch_sent_count++;
-            if (sess->touch_sent_count == 1) {
-                printf("[Touch] Enviando toques via scrcpy (%dx%d -> %d,%d).\n",
+            if (sess->touch_sent_count <= 3 || (action != AMOTION_EVENT_ACTION_MOVE && sess->rot_touch_logs < 4)) {
+                sess->rot_touch_logs++;
+                const char *aname = (action == AMOTION_EVENT_ACTION_DOWN) ? "DOWN"
+                                  : (action == AMOTION_EVENT_ACTION_UP) ? "UP" : "MOVE";
+                printf("[Touch] scrcpy %s ptr=%llu (%dx%d -> %d,%d)\n",
+                       aname, (unsigned long long)pointer_id,
                        (int)sess->screen_w, (int)sess->screen_h, (int)x, (int)y);
                 fflush(stdout);
             }
@@ -216,7 +254,8 @@ bool sx_scrcpy_send_touch(ScrcpySession *sess, uint8_t action, uint64_t pointer_
         if (ensure_adb_pipe(sess)) {
             if (!sess->adb_inject_warned) {
                 sess->adb_inject_warned = true;
-                printf("[Touch] Enviando toques via ADB persistente (%d,%d).\n", (int)x, (int)y);
+                printf("[Touch] Enviando toques via ADB persistente (%dx%d -> %d,%d) [NOTA: ADB no soporta multi-touch/hold simultaneo].\n",
+                       (int)sess->screen_w, (int)sess->screen_h, (int)x, (int)y);
                 fflush(stdout);
             }
             return sx_adb_pipe_dispatch_touch(&sess->adb_pipe, action, pointer_id, x, y);
@@ -284,28 +323,14 @@ static int run_adb_cmd_logged(const char *adb_bin, const char *serial, const cha
     return rc;
 }
 
-static void drain_server_logs(int log_fd) {
-    if (log_fd < 0) return;
-    char buf[1024];
-    ssize_t n;
-    while ((n = read(log_fd, buf, sizeof(buf) - 1)) > 0) {
-        buf[n] = '\0';
-        fprintf(stderr, "[scrcpy-server] %s", buf);
-        if (strstr(buf, "INJECT_EVENTS") != NULL || strstr(buf, "Security settings") != NULL) {
-            fprintf(stderr,
-                    "[AVISO Xiaomi/MIUI] Activa \"Depuracion USB (Ajustes de seguridad)\" en Opciones de desarrollador del celular para permitir toques y keymapping.\n");
-        }
-    }
-}
-
 static int connect_video_wait_dummy(int port, ScrcpySession *sess) {
     for (int attempt = 0; attempt < 60; attempt++) {
-        drain_server_logs(sess->server_log_fd);
+        sx_scrcpy_drain_server_logs(sess);
         if (sess->server_pid > 0) {
             int st = 0;
             pid_t exited = waitpid(sess->server_pid, &st, WNOHANG);
             if (exited == sess->server_pid) {
-                drain_server_logs(sess->server_log_fd);
+                sx_scrcpy_drain_server_logs(sess);
                 fprintf(stderr, "[scrcpy-server] Proceso termino prematuramente (status=%d).\n", st);
                 sess->server_pid = -1;
                 return -1;
@@ -333,18 +358,18 @@ static int connect_video_wait_dummy(int port, ScrcpySession *sess) {
         struct timespec ts = {0, 100 * 1000 * 1000};
         nanosleep(&ts, NULL);
     }
-    drain_server_logs(sess->server_log_fd);
+    sx_scrcpy_drain_server_logs(sess);
     return -1;
 }
 
 static int connect_local_port_with_server(int port, ScrcpySession *sess) {
     for (int attempt = 0; attempt < 35; attempt++) {
-        drain_server_logs(sess->server_log_fd);
+        sx_scrcpy_drain_server_logs(sess);
         if (sess->server_pid > 0) {
             int st = 0;
             pid_t exited = waitpid(sess->server_pid, &st, WNOHANG);
             if (exited == sess->server_pid) {
-                drain_server_logs(sess->server_log_fd);
+                sx_scrcpy_drain_server_logs(sess);
                 fprintf(stderr, "[scrcpy-server] Proceso termino prematuramente (status=%d).\n", st);
                 sess->server_pid = -1;
                 return -1;
@@ -367,7 +392,7 @@ static int connect_local_port_with_server(int port, ScrcpySession *sess) {
         struct timespec ts = {0, 100 * 1000 * 1000};
         nanosleep(&ts, NULL);
     }
-    drain_server_logs(sess->server_log_fd);
+    sx_scrcpy_drain_server_logs(sess);
     return -1;
 }
 
@@ -476,7 +501,7 @@ bool sx_scrcpy_start_native_session(ScrcpySession *sess, const PathProbeResult *
     /* 5. Read 64B device name + 4B codec + 4B width + 4B height */
     uint8_t hdr[76];
     if (!recv_exact(sess->video_fd, hdr, sizeof(hdr))) {
-        drain_server_logs(sess->server_log_fd);
+        sx_scrcpy_drain_server_logs(sess);
         fprintf(stderr, "[scrcpy] Error leyendo metadata de dispositivo/resolucion.\n");
         sx_scrcpy_stop_session(sess);
         return false;
@@ -498,7 +523,7 @@ bool sx_scrcpy_start_native_session(ScrcpySession *sess, const PathProbeResult *
         }
         fflush(stdout);
     }
-    drain_server_logs(sess->server_log_fd);
+    sx_scrcpy_drain_server_logs(sess);
     return true;
 }
 

@@ -36,6 +36,8 @@ typedef struct {
     bool dpad_left;
     bool dpad_right;
     bool dpad_touch_down;
+    float dpad_cur_nx;
+    float dpad_cur_ny;
 
     /* AIM runtime state */
     bool aim_engaged;
@@ -54,6 +56,7 @@ int sx_keymap_add_binding(KeymapState *km, KeyBindType type,
                           float nx, float ny);
 bool sx_keymap_remove_binding(KeymapState *km, int idx);
 void sx_keymap_reset_runtime(KeymapState *km);
+int sx_keymap_release_all(KeymapState *km, ScrcpySession *sess);
 
 /* Canonicalizes mouse button aliases (MOUSE_LEFT->LMB, etc.) and uppercases key names */
 void sx_keymap_canonical_key(char *dst, size_t dst_size, const char *src);

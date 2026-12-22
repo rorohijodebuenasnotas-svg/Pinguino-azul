@@ -491,13 +491,13 @@ def build_frame_interp_shader():
     c_br_armor_r = s.const_f(0.78)
     c_br_armor_t = s.const_f(0.80)
 
-    # Thresholds (5-tap cross SAD, max = 1275.0)
+    # Thresholds (3-tap horizontal SAD, max = 765.0)
     c_zero_ratio = s.const_f(0.75)      # must beat zero-motion by >=25% to warp
     c_zero_ratio_strict = s.const_f(0.60)
-    c_static_sad = s.const_f(20.0)      # avg < 4.0 luma diff -> keep razor-sharp zero-motion
-    c_cut_std = s.const_f(175.0)        # high SAD -> fallback cleanly to nearest real frame
-    c_cut_codm = s.const_f(135.0)
-    c_cut_sharp = s.const_f(90.0)
+    c_static_sad = s.const_f(12.0)      # avg < 4.0 luma diff -> keep razor-sharp zero-motion
+    c_cut_std = s.const_f(105.0)        # high SAD -> fallback cleanly to nearest real frame
+    c_cut_codm = s.const_f(82.0)
+    c_cut_sharp = s.const_f(56.0)
 
     lbl_entry = b.alloc_id()
     lbl_body = b.alloc_id()
@@ -550,13 +550,11 @@ def build_frame_interp_shader():
         return s.op(OP_FADD, s.t_float, rg, s.op(OP_FMUL, s.t_float, bl, c_luma_b))
 
     def patch_sad(px_f, py_f, cx_f, cy_f):
-        # 5-tap structural cross neighborhood around (px_f, py_f) vs (cx_f, cy_f)
+        # Fast 3-tap horizontal structural SAD (cache-line friendly on Intel DG2)
         taps = [
             (s.c_f0, s.c_f0),
             (c_f_neg2, s.c_f0),
             (c_f_pos2, s.c_f0),
-            (s.c_f0, c_f_neg2),
-            (s.c_f0, c_f_pos2),
         ]
         total = None
         for ox, oy in taps:
@@ -629,26 +627,20 @@ def build_frame_interp_shader():
                             s.op(OP_LOGICAL_OR, s.t_bool, in_hud_edge, in_xhair),
                             in_mode_hud))
 
-    # Zero-motion baseline (5-tap cross SAD)
+    # Zero-motion baseline (3-tap horizontal SAD)
     sad_zero = patch_sad(f_gx, f_gy, f_gx, f_gy)
     is_static = s.op(OP_FORD_LESS_THAN, s.t_bool, sad_zero, c_static_sad)
 
-    # Bilateral alpha-scaled motion search over 15 motion vectors (includes +-10px CoDM fast horizontal pans)
+    # Low-latency CoDM-tuned motion search (8 vectors covering recoil + fast +-10px horizontal flicks)
     candidates = [
-        (2.0, 0.0, 4.0),
-        (-2.0, 0.0, 4.0),
-        (0.0, 2.0, 4.0),
-        (0.0, -2.0, 4.0),
-        (4.0, 4.0, 8.0),
-        (-4.0, 4.0, 8.0),
-        (4.0, -4.0, 8.0),
-        (-4.0, -4.0, 8.0),
-        (6.0, 0.0, 10.0),
-        (-6.0, 0.0, 10.0),
-        (0.0, 6.0, 10.0),
-        (0.0, -6.0, 10.0),
-        (10.0, 0.0, 12.0),
-        (-10.0, 0.0, 12.0),
+        (2.0, 0.0, 2.5),
+        (-2.0, 0.0, 2.5),
+        (0.0, 2.0, 2.5),
+        (0.0, -2.0, 2.5),
+        (6.0, 0.0, 6.0),
+        (-6.0, 0.0, 6.0),
+        (10.0, 0.0, 7.5),
+        (-10.0, 0.0, 7.5),
     ]
 
     best_sad = sad_zero

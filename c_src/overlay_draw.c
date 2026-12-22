@@ -217,13 +217,13 @@ SxToolbarBtn sx_overlay_hit_toolbar(int mx, int my, int cw, int ch) {
     return TB_NONE;
 }
 
-int sx_overlay_hit_test(const KeymapState *km, int mx, int my, int cw, int ch) {
-    if (!km || cw <= 0 || ch <= 0) return -1;
-    int min_dim = (cw < ch) ? cw : ch;
+int sx_overlay_hit_test(const KeymapState *km, int mx, int my, const SxSdlRect *vp) {
+    if (!km || !vp || vp->w <= 0 || vp->h <= 0) return -1;
+    int min_dim = (vp->w < vp->h) ? vp->w : vp->h;
     for (int i = km->count - 1; i >= 0; i--) {
         const KeyBinding *b = &km->bindings[i];
-        int cx = (int)lroundf(b->nx * (float)cw);
-        int cy = (int)lroundf(b->ny * (float)ch);
+        int cx = vp->x + (int)lroundf(b->nx * (float)vp->w);
+        int cy = vp->y + (int)lroundf(b->ny * (float)vp->h);
         int r = badge_radius_px(b, min_dim) + 4;
         int dx = mx - cx;
         int dy = my - cy;
@@ -234,12 +234,12 @@ int sx_overlay_hit_test(const KeymapState *km, int mx, int my, int cw, int ch) {
     return -1;
 }
 
-bool sx_overlay_hit_delete_badge(const KeymapState *km, int sel_idx, int mx, int my, int cw, int ch) {
-    if (!km || sel_idx < 0 || sel_idx >= km->count || cw <= 0 || ch <= 0) return false;
-    int min_dim = (cw < ch) ? cw : ch;
+bool sx_overlay_hit_delete_badge(const KeymapState *km, int sel_idx, int mx, int my, const SxSdlRect *vp) {
+    if (!km || !vp || sel_idx < 0 || sel_idx >= km->count || vp->w <= 0 || vp->h <= 0) return false;
+    int min_dim = (vp->w < vp->h) ? vp->w : vp->h;
     const KeyBinding *b = &km->bindings[sel_idx];
-    int cx = (int)lroundf(b->nx * (float)cw);
-    int cy = (int)lroundf(b->ny * (float)ch);
+    int cx = vp->x + (int)lroundf(b->nx * (float)vp->w);
+    int cy = vp->y + (int)lroundf(b->ny * (float)vp->h);
     int r = badge_radius_px(b, min_dim);
     int bx = cx + (int)lroundf((float)r * 0.72f);
     int by = cy - (int)lroundf((float)r * 0.72f);
@@ -248,13 +248,13 @@ bool sx_overlay_hit_delete_badge(const KeymapState *km, int sel_idx, int mx, int
     return (dx * dx + dy * dy) <= (11 * 11);
 }
 
-bool sx_overlay_hit_dpad_resize(const KeymapState *km, int sel_idx, int mx, int my, int cw, int ch) {
-    if (!km || sel_idx < 0 || sel_idx >= km->count || cw <= 0 || ch <= 0) return false;
+bool sx_overlay_hit_dpad_resize(const KeymapState *km, int sel_idx, int mx, int my, const SxSdlRect *vp) {
+    if (!km || !vp || sel_idx < 0 || sel_idx >= km->count || vp->w <= 0 || vp->h <= 0) return false;
     const KeyBinding *b = &km->bindings[sel_idx];
     if (b->type != BIND_DPAD) return false;
-    int min_dim = (cw < ch) ? cw : ch;
-    int cx = (int)lroundf(b->nx * (float)cw);
-    int cy = (int)lroundf(b->ny * (float)ch);
+    int min_dim = (vp->w < vp->h) ? vp->w : vp->h;
+    int cx = vp->x + (int)lroundf(b->nx * (float)vp->w);
+    int cy = vp->y + (int)lroundf(b->ny * (float)vp->h);
     int r = badge_radius_px(b, min_dim);
     int hx = cx + (int)lroundf((float)r * 0.72f);
     int hy = cy + (int)lroundf((float)r * 0.72f);
@@ -273,9 +273,12 @@ static bool is_tool_active(SxEditTool tool, SxToolbarBtn btn) {
 
 void sx_overlay_render(const SxOverlayDrawApi *api, void *ren,
                        const KeymapState *km, const SxOverlayState *st,
-                       int cw, int ch, double now_ms) {
+                       int cw, int ch, const SxSdlRect *vp, double now_ms) {
     if (!api || !ren || !km || !st || cw <= 0 || ch <= 0) return;
     if (!api->SetRenderDrawColor || !api->RenderFillRect || !api->RenderDrawLine) return;
+
+    SxSdlRect full_vp = {0, 0, cw, ch};
+    const SxSdlRect *v = (vp && vp->w > 0 && vp->h > 0) ? vp : &full_vp;
 
     if (api->SetRenderDrawBlendMode) {
         api->SetRenderDrawBlendMode(ren, SX_SDL_BLENDMODE_BLEND);
@@ -283,8 +286,8 @@ void sx_overlay_render(const SxOverlayDrawApi *api, void *ren,
 
     /* Touch feedback ripple on direct phone click/drag */
     if (st->has_ripple && now_ms < st->ripple_until_ms) {
-        int rx = (int)lroundf(st->ripple_nx * (float)cw);
-        int ry = (int)lroundf(st->ripple_ny * (float)ch);
+        int rx = v->x + (int)lroundf(st->ripple_nx * (float)v->w);
+        int ry = v->y + (int)lroundf(st->ripple_ny * (float)v->h);
         float frac = (float)((st->ripple_until_ms - now_ms) / 220.0);
         if (frac < 0.0f) frac = 0.0f;
         if (frac > 1.0f) frac = 1.0f;
@@ -307,14 +310,14 @@ void sx_overlay_render(const SxOverlayDrawApi *api, void *ren,
         return;
     }
 
-    int min_dim = (cw < ch) ? cw : ch;
+    int min_dim = (v->w < v->h) ? v->w : v->h;
     uint8_t fill_a = st->edit_mode ? 115 : 58;
     uint8_t ring_a = st->edit_mode ? 245 : 165;
 
     for (int i = 0; i < km->count; i++) {
         const KeyBinding *b = &km->bindings[i];
-        int cx = (int)lroundf(b->nx * (float)cw);
-        int cy = (int)lroundf(b->ny * (float)ch);
+        int cx = v->x + (int)lroundf(b->nx * (float)v->w);
+        int cy = v->y + (int)lroundf(b->ny * (float)v->h);
         int r = badge_radius_px(b, min_dim);
         bool is_sel = st->edit_mode && (i == st->selected_idx);
 
@@ -418,8 +421,8 @@ void sx_overlay_render(const SxOverlayDrawApi *api, void *ren,
 
     /* Pulsing amber crosshair while waiting for key/mouse press */
     if (st->waiting_for_key) {
-        int px = (int)lroundf(st->pending_nx * (float)cw);
-        int py = (int)lroundf(st->pending_ny * (float)ch);
+        int px = v->x + (int)lroundf(st->pending_nx * (float)v->w);
+        int py = v->y + (int)lroundf(st->pending_ny * (float)v->h);
         draw_filled_circle(api, ren, px, py, 24, 255, 175, 0, 125);
         draw_ring(api, ren, px, py, 24, 3, 255, 225, 95, 255);
         draw_label_pill(api, ren, px, py - 4, "?", 2, 255, 250, 210);
@@ -495,10 +498,13 @@ void sx_overlay_render(const SxOverlayDrawApi *api, void *ren,
             msg = st->toast;
             mr = 135; mg = 255; mb = 175;
         } else if (km->aim_engaged) {
-            msg = "AIM ACTIVO: LMB DISPARO | RMB APUNTAR | TAB SOLTAR";
+            msg = "AIM ACTIVO: LMB DISPARO | RMB APUNTAR | TAB/ESC SOLTAR";
             mr = 255; mg = 175; mb = 165;
+        } else if (km->count == 0) {
+            msg = "SIN TECLAS: PULSA F2 O CARGA 'PRESET CODM' EN EL LAUNCHER";
+            mr = 255; mg = 220; mb = 120;
         } else {
-            msg = "CLICK: TOCAR CEL | F1: MAPA | F2: EDITAR ENCIMA | TAB: AIM";
+            msg = "CLICK: TOCAR | TAB: AIM+LMB/RMB | F1: MAPA | F2: EDITAR";
         }
         int tw = text_width_px(msg, 1);
         draw_text(api, ren, (cw > tw) ? (cw - tw) / 2 : 6, 6, msg, 1, mr, mg, mb, 255);

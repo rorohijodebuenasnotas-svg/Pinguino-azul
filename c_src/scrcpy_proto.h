@@ -33,6 +33,9 @@ typedef struct {
     bool scrcpy_inject_denied;
     bool adb_inject_warned;
     uint32_t touch_sent_count;
+    uint16_t last_touch_w;
+    uint16_t last_touch_h;
+    uint32_t rot_touch_logs;
     int control_mode; /* 0 = auto (scrcpy + ADB fallback), 1 = scrcpy, 2 = adb */
     AdbInputPipe adb_pipe;
     char adb_bin[SX_MAX_PATH];
@@ -54,6 +57,7 @@ bool sx_scrcpy_has_control(const ScrcpySession *sess);
 void sx_scrcpy_drain_server_logs(ScrcpySession *sess);
 void sx_scrcpy_drain_control_in(ScrcpySession *sess);
 bool sx_scrcpy_test_adb_touch(const char *adb_bin, const char *serial, char *out_msg, size_t msg_size);
+bool sx_scrcpy_query_display_dims(const ScrcpySession *sess, int *out_w, int *out_h);
 
 bool sx_scrcpy_send_touch(ScrcpySession *sess, uint8_t action, uint64_t pointer_id,
                           int32_t x, int32_t y, uint16_t pressure);

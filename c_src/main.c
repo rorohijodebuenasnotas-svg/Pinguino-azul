@@ -8,6 +8,7 @@
 #include "keymapper.h"
 #include "overlay_draw.h"
 #include "scrcpy_proto.h"
+#include "sps_parser.h"
 #include "video_pipeline.h"
 #include "xess_bridge.h"
 
@@ -295,8 +296,13 @@ static int run_self_tests(void) {
     /* Upserting LMB must move existing badge instead of duplicating */
     int idx_fire2 = sx_keymap_add_binding(&okm, BIND_TAP, "LMB", "Disparo", 0.82f, 0.62f);
     assert(idx_fire2 == idx_fire && okm.count == 3);
-    assert(sx_overlay_hit_test(&okm, 820, 372, 1000, 600) == idx_fire);
-    assert(sx_overlay_hit_test(&okm, 500, 100, 1000, 600) == -1);
+    SxSdlRect tvp = {0, 0, 1000, 600};
+    assert(sx_overlay_hit_test(&okm, 820, 372, &tvp) == idx_fire);
+    assert(sx_overlay_hit_test(&okm, 500, 100, &tvp) == -1);
+    /* Letterboxed viewport offset must map badges inside video frame, not black bars */
+    SxSdlRect lvp = {100, 50, 800, 500};
+    assert(sx_overlay_hit_test(&okm, 100 + (int)(0.82f * 800), 50 + (int)(0.62f * 500), &lvp) == idx_fire);
+    assert(sx_overlay_hit_test(&okm, 10, 10, &lvp) == -1);
     /* Toolbar button hit-test across 7 buttons */
     assert(sx_overlay_hit_toolbar(60, 16, 700, 500) == TB_ADD_TAP);
     assert(sx_overlay_hit_toolbar(150, 16, 700, 500) == TB_ADD_FIRE);
@@ -304,12 +310,12 @@ static int run_self_tests(void) {
     assert(sx_overlay_hit_toolbar(660, 16, 700, 500) == TB_SAVE);
     assert(sx_overlay_hit_toolbar(350, 120, 700, 500) == TB_NONE);
     /* Selected badge delete dot (top-right) and dpad resize dot (bottom-right) */
-    assert(sx_overlay_hit_delete_badge(&okm, idx_fire, 820 + 17, 372 - 17, 1000, 600) == true);
-    assert(sx_overlay_hit_delete_badge(&okm, idx_fire, 820, 372, 1000, 600) == false);
+    assert(sx_overlay_hit_delete_badge(&okm, idx_fire, 820 + 17, 372 - 17, &tvp) == true);
+    assert(sx_overlay_hit_delete_badge(&okm, idx_fire, 820, 372, &tvp) == false);
     int dpad_r = (int)(okm.bindings[idx_dpad].radius * 600.0f);
     int dpad_off = (int)((float)dpad_r * 0.72f);
-    assert(sx_overlay_hit_dpad_resize(&okm, idx_dpad, 200 + dpad_off, 420 + dpad_off, 1000, 600) == true);
-    assert(sx_overlay_hit_dpad_resize(&okm, idx_fire, 820 + 17, 372 + 17, 1000, 600) == false);
+    assert(sx_overlay_hit_dpad_resize(&okm, idx_dpad, 200 + dpad_off, 420 + dpad_off, &tvp) == true);
+    assert(sx_overlay_hit_dpad_resize(&okm, idx_fire, 820 + 17, 372 + 17, &tvp) == false);
 
     const char *tmp_km = "/tmp/sx_test_overlay_keymap.json";
     assert(sx_keymap_save_json(&okm, tmp_km, 1280, 720));
@@ -320,6 +326,65 @@ static int run_self_tests(void) {
     assert(strcmp(rkm.bindings[2].key, "RMB") == 0);
     assert(sx_keymap_remove_binding(&rkm, 1) && rkm.count == 2);
     remove(tmp_km);
+
+    printf("[TEST] 9. H.264 SPS rotation parser (720x1600 <-> 1600x720) + upscale cap...\n");
+    /* Minimal valid Annex-B Baseline H.264 SPS: 720x1600 (45x100 MBs, frame_mbs_only=1) */
+    const uint8_t sps_portrait[] = {
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x28,
+        0xE9, 0x01, 0x68, 0x19, 0x20
+    };
+    /* Build 720x1600 and 1600x720 programmatically via Exp-Golomb sanity check using real known SPS bytes */
+    int pw = 0, ph = 0;
+    /* Construct exact SPS bitstream for 720x1600 (pic_width_in_mbs_minus1=44, pic_height_in_map_units_minus1=99) */
+    /* Standard H.264 Baseline profile 0x42 0xC0 0x28:
+       sps_id=0 (1), log2_max_frame_num_minus4=0 (1), poc_type=0 (1), log2_max_poc_lsb_minus4=0 (1),
+       max_num_ref_frames=1 (010), gaps=0 (0),
+       w=44 -> ue(44)=00000 101101 (45=0b101101, 11 bits),
+       h=99 -> ue(99)=000000 1100100 (100=0b1100100, 13 bits),
+       frame_mbs_only=1 (1), direct_8x8=1 (1), crop=0 (0)
+       Bits: 1111 0100 | 0000 0101 | 1010 0000 | 0110 0100 | 1101 0000 */
+    const uint8_t sps_720x1600[] = {
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xC0, 0x28,
+        0xF4, 0x05, 0xA0, 0x64, 0xD0
+    };
+    assert(sx_sps_parse_dims(sps_720x1600, sizeof(sps_720x1600), false, &pw, &ph));
+    assert(pw == 720 && ph == 1600);
+    /* Landscape 1600x720 (w=99, h=44):
+       Bits: 1111 0100 | 0000 0011 | 0010 0000 | 0010 1101 | 1101 0000 */
+    const uint8_t sps_1600x720[] = {
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xC0, 0x28,
+        0xF4, 0x03, 0x20, 0x2D, 0xD0
+    };
+    (void)sps_portrait;
+    assert(sx_sps_parse_dims(sps_1600x720, sizeof(sps_1600x720), false, &pw, &ph));
+    assert(pw == 1600 && ph == 720);
+
+    /* AUD-preceded landscape SPS (what Xiaomi MediaCodec often emits on CoDM rotation) */
+    const uint8_t aud_plus_sps_1600x720[] = {
+        0x00, 0x00, 0x01, 0x09, 0xF0,
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xC0, 0x28,
+        0xF4, 0x03, 0x20, 0x2D, 0xD0
+    };
+    assert(sx_sps_parse_dims(aud_plus_sps_1600x720, sizeof(aud_plus_sps_1600x720), false, &pw, &ph));
+    assert(pw == 1600 && ph == 720);
+
+    /* Real CoDM profile parsing + release_all stuck-pointer prevention */
+    KeymapState codm_km;
+    assert(sx_keymap_load_json(&codm_km, "profiles/codm_emulator.json"));
+    assert(codm_km.count == 15);
+    assert(sx_keymap_handle_key(&codm_km, &dummy_sess, "W", true) == 2);
+    assert(sx_keymap_handle_key(&codm_km, &dummy_sess, "TAB", true) == 0);
+    assert(sx_keymap_handle_key(&codm_km, &dummy_sess, "LMB", true) == 1);
+    assert(codm_km.dpad_touch_down == true && codm_km.aim_engaged == true);
+    int rel_n = sx_keymap_release_all(&codm_km, &dummy_sess);
+    assert(rel_n == 2);
+    assert(codm_km.dpad_touch_down == false && codm_km.aim_engaged == false);
+    assert(codm_km.bindings[2].active == false);
+
+    XessContext cap_ctx;
+    assert(sx_xess_init(&cap_ctx, NULL, 1920, 864, XESS_PRESET_PERFORMANCE, true));
+    assert(cap_ctx.output_width == 2560 && (cap_ctx.output_height & 1) == 0);
+    sx_xess_shutdown(&cap_ctx);
 
     printf("[TEST] ALL C CORE SELF-TESTS PASSED.\n");
     return 0;

@@ -7,6 +7,8 @@
 
 void sx_keymap_init(KeymapState *km) {
     memset(km, 0, sizeof(*km));
+    km->dpad_cur_nx = 0.2f;
+    km->dpad_cur_ny = 0.7f;
     km->aim_cur_nx = 0.5f;
     km->aim_cur_ny = 0.5f;
 }
@@ -341,6 +343,8 @@ bool sx_keymap_remove_binding(KeymapState *km, int idx) {
     return true;
 }
 
+static void to_px(const ScrcpySession *sess, float nx, float ny, int32_t *px, int32_t *py);
+
 void sx_keymap_reset_runtime(KeymapState *km) {
     if (!km) return;
     for (int i = 0; i < km->count; i++) {
@@ -350,6 +354,44 @@ void sx_keymap_reset_runtime(KeymapState *km) {
     km->dpad_touch_down = false;
     km->aim_engaged = false;
     km->aim_touch_down = false;
+}
+
+int sx_keymap_release_all(KeymapState *km, ScrcpySession *sess) {
+    if (!km) return 0;
+    int released = 0;
+    bool can_send = sx_scrcpy_has_control(sess);
+
+    for (int i = 0; i < km->count; i++) {
+        KeyBinding *b = &km->bindings[i];
+        if (b->type == BIND_TAP && b->active) {
+            if (can_send) {
+                int32_t px, py;
+                to_px(sess, b->nx, b->ny, &px, &py);
+                sx_scrcpy_send_touch(sess, AMOTION_EVENT_ACTION_UP, b->pointer_id, px, py, 0);
+            }
+            b->active = false;
+            released++;
+        } else if (b->type == BIND_DPAD && km->dpad_touch_down) {
+            if (can_send) {
+                int32_t px, py;
+                to_px(sess, km->dpad_cur_nx, km->dpad_cur_ny, &px, &py);
+                sx_scrcpy_send_touch(sess, AMOTION_EVENT_ACTION_UP, b->pointer_id, px, py, 0);
+            }
+            km->dpad_touch_down = false;
+            released++;
+        } else if (b->type == BIND_AIM && km->aim_touch_down) {
+            if (can_send) {
+                int32_t px, py;
+                to_px(sess, km->aim_cur_nx, km->aim_cur_ny, &px, &py);
+                sx_scrcpy_send_touch(sess, AMOTION_EVENT_ACTION_UP, b->pointer_id, px, py, 0);
+            }
+            km->aim_touch_down = false;
+            released++;
+        }
+    }
+
+    sx_keymap_reset_runtime(km);
+    return released;
 }
 
 bool sx_keymap_compute_dpad_pos(const KeymapState *km, const KeyBinding *b,
@@ -437,17 +479,23 @@ int sx_keymap_handle_key(KeymapState *km, ScrcpySession *sess,
                         sx_scrcpy_send_touch(sess, AMOTION_EVENT_ACTION_DOWN, b->pointer_id, cx, cy, 0xffff);
                         sx_scrcpy_send_touch(sess, AMOTION_EVENT_ACTION_MOVE, b->pointer_id, px, py, 0xffff);
                     }
+                    km->dpad_cur_nx = tx;
+                    km->dpad_cur_ny = ty;
                     km->dpad_touch_down = true;
                     actions_sent += 2;
                 } else if (active_dir && km->dpad_touch_down) {
                     if (can_send) {
                         sx_scrcpy_send_touch(sess, AMOTION_EVENT_ACTION_MOVE, b->pointer_id, px, py, 0xffff);
                     }
+                    km->dpad_cur_nx = tx;
+                    km->dpad_cur_ny = ty;
                     actions_sent++;
                 } else if (!active_dir && km->dpad_touch_down) {
                     if (can_send) {
                         sx_scrcpy_send_touch(sess, AMOTION_EVENT_ACTION_UP, b->pointer_id, px, py, 0);
                     }
+                    km->dpad_cur_nx = b->nx;
+                    km->dpad_cur_ny = b->ny;
                     km->dpad_touch_down = false;
                     actions_sent++;
                 }
