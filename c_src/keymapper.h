@@ -47,12 +47,23 @@ typedef struct {
 void sx_keymap_init(KeymapState *km);
 bool sx_keymap_load_json(KeymapState *km, const char *path);
 bool sx_keymap_parse_json_str(KeymapState *km, const char *json_str);
+bool sx_keymap_save_json(const KeymapState *km, const char *path, int screen_w, int screen_h);
+
+int sx_keymap_add_binding(KeymapState *km, KeyBindType type,
+                          const char *key, const char *label,
+                          float nx, float ny);
+bool sx_keymap_remove_binding(KeymapState *km, int idx);
+void sx_keymap_reset_runtime(KeymapState *km);
+
+/* Canonicalizes mouse button aliases (MOUSE_LEFT->LMB, etc.) and uppercases key names */
+void sx_keymap_canonical_key(char *dst, size_t dst_size, const char *src);
+bool sx_keymap_is_mouse_button(const char *key_name);
 
 /* Computes normalized (x, y) touch target for current DPAD state */
 bool sx_keymap_compute_dpad_pos(const KeymapState *km, const KeyBinding *b,
                                 float *out_nx, float *out_ny);
 
-/* Dispatch keyboard/mouse inputs into scrcpy control protocol */
+/* Dispatch keyboard/mouse inputs into scrcpy/ADB control backend */
 int sx_keymap_handle_key(KeymapState *km, ScrcpySession *sess,
                          const char *key_name, bool is_down);
 int sx_keymap_handle_mouse_delta(KeymapState *km, ScrcpySession *sess,

@@ -1,10 +1,12 @@
 #define _POSIX_C_SOURCE 200809L
 #include "common.h"
 #include "adb_monitor.h"
+#include "adb_boost.h"
 #include "dg2_translator.h"
 #include "dg2_spirv_shaders.h"
 #include "dg2_vulkan_compute.h"
 #include "keymapper.h"
+#include "overlay_draw.h"
 #include "scrcpy_proto.h"
 #include "video_pipeline.h"
 #include "xess_bridge.h"
@@ -105,6 +107,31 @@ static void print_devices_json(const AdbDeviceInfo *devs, int count, bool adb_fo
                (i + 1 < count) ? "," : "");
     }
     printf("  ]\n}\n");
+}
+
+static void print_boost_json(const AdbBoostResult *r, const char *action) {
+    char esc_notes[1024];
+    sx_json_escape(r->notes, esc_notes, sizeof(esc_notes));
+    printf("{\n"
+           "  \"action\": \"%s\",\n"
+           "  \"ok\": %s,\n"
+           "  \"ram_before_mb\": %ld,\n"
+           "  \"ram_after_mb\": %ld,\n"
+           "  \"apps_stopped\": %d,\n"
+           "  \"anims_disabled\": %s,\n"
+           "  \"perf_mode_set\": %s,\n"
+           "  \"refresh_hint_set\": %s,\n"
+           "  \"notes\": \"%s\"\n"
+           "}\n",
+           action,
+           r->ok ? "true" : "false",
+           r->ram_before_mb,
+           r->ram_after_mb,
+           r->apps_stopped,
+           r->anims_disabled ? "true" : "false",
+           r->perf_mode_set ? "true" : "false",
+           r->refresh_hint_set ? "true" : "false",
+           esc_notes);
 }
 
 static XessPreset parse_preset(const char *s) {
@@ -217,13 +244,90 @@ static int run_self_tests(void) {
     assert(dg2_frame_interp_spv[0] == 0x07230203u);
     assert(dg2_frame_interp_spv[1] == 0x00010000u);
 
+    printf("[TEST] 7. Mouse button mapping + Modo Diablo package safety...\n");
+    char canon[24];
+    sx_keymap_canonical_key(canon, sizeof(canon), "mouse_left");
+    assert(strcmp(canon, "LMB") == 0);
+    sx_keymap_canonical_key(canon, sizeof(canon), "MOUSE_RIGHT");
+    assert(strcmp(canon, "RMB") == 0);
+    sx_keymap_canonical_key(canon, sizeof(canon), "mouse_middle");
+    assert(strcmp(canon, "MMB") == 0);
+    sx_keymap_canonical_key(canon, sizeof(canon), "MOUSE_X1");
+    assert(strcmp(canon, "MOUSE4") == 0);
+    assert(sx_keymap_is_mouse_button("LMB"));
+    assert(sx_keymap_is_mouse_button("mouse_right"));
+    assert(!sx_keymap_is_mouse_button("SPACE"));
+
+    const char *mouse_km_json =
+        "{\"bindings\":["
+        "{\"type\":\"aim\",\"label\":\"Cam\",\"key\":\"TAB\",\"nx\":0.6,\"ny\":0.5},"
+        "{\"type\":\"tap\",\"label\":\"Fire\",\"key\":\"MOUSE_LEFT\",\"nx\":0.85,\"ny\":0.63},"
+        "{\"type\":\"tap\",\"label\":\"ADS\",\"key\":\"RMB\",\"nx\":0.92,\"ny\":0.5}"
+        "]}";
+    KeymapState mkm;
+    assert(sx_keymap_parse_json_str(&mkm, mouse_km_json));
+    assert(sx_keymap_handle_key(&mkm, &dummy_sess, "TAB", true) == 0);
+    assert(mkm.aim_engaged == true);
+    assert(sx_keymap_handle_key(&mkm, &dummy_sess, "LMB", true) == 1);
+    assert(mkm.bindings[1].active == true);
+    assert(mkm.aim_engaged == true);
+    assert(sx_keymap_handle_key(&mkm, &dummy_sess, "RMB", true) == 1);
+    assert(mkm.bindings[2].active == true);
+    assert(sx_keymap_handle_key(&mkm, &dummy_sess, "MOUSE_LEFT", false) == 1);
+    assert(mkm.bindings[1].active == false);
+
+    assert(sx_adb_should_skip_package("com.activision.callofduty.shooter") == true);
+    assert(sx_adb_should_skip_package("com.garena.game.codm") == true);
+    assert(sx_adb_should_skip_package("com.miui.home") == true);
+    assert(sx_adb_should_skip_package("com.google.android.inputmethod.latin") == true);
+    assert(sx_adb_should_skip_package("com.instagram.android") == false);
+    assert(sx_adb_should_skip_package("com.whatsapp") == false);
+    assert(sx_adb_is_safe_pkg_name("com.instagram.android") == true);
+    assert(sx_adb_is_safe_pkg_name("com.bad;rm -rf /") == false);
+
+    printf("[TEST] 8. Live overlay hit-test + toolbar + delete/resize + LMB/RMB upsert...\n");
+    KeymapState okm;
+    sx_keymap_init(&okm);
+    int idx_dpad = sx_keymap_add_binding(&okm, BIND_DPAD, NULL, "Mover", 0.2f, 0.7f);
+    int idx_fire = sx_keymap_add_binding(&okm, BIND_TAP, "MOUSE_LEFT", "Disparar", 0.8f, 0.6f);
+    int idx_ads = sx_keymap_add_binding(&okm, BIND_TAP, "MOUSE_RIGHT", "Apuntar", 0.9f, 0.5f);
+    assert(idx_dpad == 0 && idx_fire == 1 && idx_ads == 2 && okm.count == 3);
+    /* Upserting LMB must move existing badge instead of duplicating */
+    int idx_fire2 = sx_keymap_add_binding(&okm, BIND_TAP, "LMB", "Disparo", 0.82f, 0.62f);
+    assert(idx_fire2 == idx_fire && okm.count == 3);
+    assert(sx_overlay_hit_test(&okm, 820, 372, 1000, 600) == idx_fire);
+    assert(sx_overlay_hit_test(&okm, 500, 100, 1000, 600) == -1);
+    /* Toolbar button hit-test across 7 buttons */
+    assert(sx_overlay_hit_toolbar(60, 16, 700, 500) == TB_ADD_TAP);
+    assert(sx_overlay_hit_toolbar(150, 16, 700, 500) == TB_ADD_FIRE);
+    assert(sx_overlay_hit_toolbar(250, 16, 700, 500) == TB_ADD_ADS);
+    assert(sx_overlay_hit_toolbar(660, 16, 700, 500) == TB_SAVE);
+    assert(sx_overlay_hit_toolbar(350, 120, 700, 500) == TB_NONE);
+    /* Selected badge delete dot (top-right) and dpad resize dot (bottom-right) */
+    assert(sx_overlay_hit_delete_badge(&okm, idx_fire, 820 + 17, 372 - 17, 1000, 600) == true);
+    assert(sx_overlay_hit_delete_badge(&okm, idx_fire, 820, 372, 1000, 600) == false);
+    int dpad_r = (int)(okm.bindings[idx_dpad].radius * 600.0f);
+    int dpad_off = (int)((float)dpad_r * 0.72f);
+    assert(sx_overlay_hit_dpad_resize(&okm, idx_dpad, 200 + dpad_off, 420 + dpad_off, 1000, 600) == true);
+    assert(sx_overlay_hit_dpad_resize(&okm, idx_fire, 820 + 17, 372 + 17, 1000, 600) == false);
+
+    const char *tmp_km = "/tmp/sx_test_overlay_keymap.json";
+    assert(sx_keymap_save_json(&okm, tmp_km, 1280, 720));
+    KeymapState rkm;
+    assert(sx_keymap_load_json(&rkm, tmp_km));
+    assert(rkm.count == 3);
+    assert(strcmp(rkm.bindings[1].key, "LMB") == 0);
+    assert(strcmp(rkm.bindings[2].key, "RMB") == 0);
+    assert(sx_keymap_remove_binding(&rkm, 1) && rkm.count == 2);
+    remove(tmp_km);
+
     printf("[TEST] ALL C CORE SELF-TESTS PASSED.\n");
     return 0;
 }
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "Uso: %s [--probe-paths | --list-devices | --run | --test-self]\n", argv[0]);
+        fprintf(stderr, "Uso: %s [--probe-paths | --list-devices | --run | --diablo-boost | --diablo-restore | --test-touch | --test-self]\n", argv[0]);
         return 1;
     }
 
@@ -240,6 +344,9 @@ int main(int argc, char **argv) {
     cfg.bit_rate_mbps = 16;
     cfg.xess_preset = XESS_PRESET_QUALITY;
     cfg.fg_multiplier = 4;
+    cfg.fg_profile = 1;    /* default CoDM anti-distortion + HUD shield */
+    cfg.codm_hud_mode = 0; /* default MP (Multijugador) */
+    cfg.control_mode = 0;  /* default auto (scrcpy + ADB fallback) */
 
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--scrcpy-dir") == 0 && i + 1 < argc) {
@@ -263,6 +370,20 @@ int main(int argc, char **argv) {
                 cfg.fg_multiplier = 1;
                 cfg.enable_frame_gen = false;
             }
+        } else if (strcmp(argv[i], "--fg-profile") == 0 && i + 1 < argc) {
+            const char *pf = argv[++i];
+            if (strcmp(pf, "standard") == 0) cfg.fg_profile = 0;
+            else if (strcmp(pf, "sharp") == 0) cfg.fg_profile = 2;
+            else cfg.fg_profile = 1;
+        } else if (strcmp(argv[i], "--codm-mode") == 0 && i + 1 < argc) {
+            const char *cm = argv[++i];
+            if (strcmp(cm, "br") == 0 || strcmp(cm, "BR") == 0) cfg.codm_hud_mode = 1;
+            else cfg.codm_hud_mode = 0;
+        } else if (strcmp(argv[i], "--control-mode") == 0 && i + 1 < argc) {
+            const char *ctrl = argv[++i];
+            if (strcmp(ctrl, "scrcpy") == 0) cfg.control_mode = 1;
+            else if (strcmp(ctrl, "adb") == 0) cfg.control_mode = 2;
+            else cfg.control_mode = 0;
         } else if (strcmp(argv[i], "--pipeline-mode") == 0) {
             cfg.pipeline_mode = true;
         } else if (strcmp(argv[i], "--no-audio") == 0) {
@@ -284,6 +405,29 @@ int main(int argc, char **argv) {
 
     PathProbeResult probe;
     sx_probe_paths(cfg.scrcpy_dir, cfg.xess_dir, &probe);
+
+    if (strcmp(mode, "--diablo-boost") == 0) {
+        AdbBoostResult res;
+        bool ok = sx_adb_diablo_boost(probe.adb_bin_path, cfg.device_serial, &res);
+        print_boost_json(&res, "boost");
+        return ok ? 0 : 1;
+    }
+
+    if (strcmp(mode, "--diablo-restore") == 0) {
+        AdbBoostResult res;
+        bool ok = sx_adb_diablo_restore(probe.adb_bin_path, cfg.device_serial, &res);
+        print_boost_json(&res, "restore");
+        return ok ? 0 : 1;
+    }
+
+    if (strcmp(mode, "--test-touch") == 0) {
+        char msg[512] = {0};
+        char esc_msg[1024] = {0};
+        bool ok = sx_scrcpy_test_adb_touch(probe.adb_bin_path, cfg.device_serial, msg, sizeof(msg));
+        sx_json_escape(msg, esc_msg, sizeof(esc_msg));
+        printf("{\n  \"ok\": %s,\n  \"message\": \"%s\"\n}\n", ok ? "true" : "false", esc_msg);
+        return ok ? 0 : 1;
+    }
 
     if (strcmp(mode, "--probe-paths") == 0) {
         print_probe_json(&probe);

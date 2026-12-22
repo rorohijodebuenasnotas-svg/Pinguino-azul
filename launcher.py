@@ -28,6 +28,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CORE_BIN = os.path.join(BASE_DIR, "build", "scrcpy_xess_core")
 CONFIG_PATH = os.path.join(BASE_DIR, "launcher_config.json")
 DEFAULT_KEYMAP_PATH = os.path.join(BASE_DIR, "profiles", "default_keymap.json")
+CODM_KEYMAP_PATH = os.path.join(BASE_DIR, "profiles", "codm_emulator.json")
 
 BG = "#111419"
 PANEL = "#181d24"
@@ -45,8 +46,8 @@ class ScrcpyXessLauncher:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("Scrcpy + Intel XeSS Launcher (Nativo C/Linux)")
-        self.root.geometry("1180x820")
-        self.root.minsize(1020, 720)
+        self.root.geometry("1180x840")
+        self.root.minsize(1020, 740)
         self.root.configure(bg=BG)
 
         self.scrcpy_dir = tk.StringVar(value="")
@@ -55,6 +56,9 @@ class ScrcpyXessLauncher:
         self.xess_preset = tk.StringVar(value="quality")
         self.frame_gen = tk.BooleanVar(value=True)
         self.fg_mult = tk.IntVar(value=4)
+        self.fg_profile = tk.StringVar(value="codm")
+        self.codm_mode = tk.StringVar(value="mp")
+        self.control_mode = tk.StringVar(value="auto")
         self.pipeline_mode = tk.BooleanVar(value=True)
         self.max_size = tk.IntVar(value=1920)
         self.max_fps = tk.IntVar(value=60)
@@ -128,6 +132,9 @@ class ScrcpyXessLauncher:
                 self.xess_preset.set(data.get("xess_preset", "quality"))
                 self.frame_gen.set(bool(data.get("frame_gen", True)))
                 self.fg_mult.set(int(data.get("fg_mult", 4)))
+                self.fg_profile.set(data.get("fg_profile", "codm"))
+                self.codm_mode.set(data.get("codm_mode", "mp"))
+                self.control_mode.set(data.get("control_mode", "auto"))
                 self.pipeline_mode.set(bool(data.get("pipeline_mode", True)))
                 self.max_size.set(int(data.get("max_size", 1920)))
                 self.max_fps.set(int(data.get("max_fps", 60)))
@@ -147,6 +154,9 @@ class ScrcpyXessLauncher:
             "xess_preset": self.xess_preset.get(),
             "frame_gen": self.frame_gen.get(),
             "fg_mult": self.fg_mult.get(),
+            "fg_profile": self.fg_profile.get(),
+            "codm_mode": self.codm_mode.get(),
+            "control_mode": self.control_mode.get(),
             "pipeline_mode": self.pipeline_mode.get(),
             "max_size": self.max_size.get(),
             "max_fps": self.max_fps.get(),
@@ -209,7 +219,7 @@ class ScrcpyXessLauncher:
         main_pane = tk.Frame(self.root, bg=BG)
         main_pane.pack(fill="both", expand=True, padx=12, pady=6)
 
-        left_col = tk.Frame(main_pane, bg=PANEL, width=340, highlightbackground=BORDER, highlightthickness=1)
+        left_col = tk.Frame(main_pane, bg=PANEL, width=360, highlightbackground=BORDER, highlightthickness=1)
         left_col.pack(side="left", fill="y", padx=(0, 8))
         left_col.pack_propagate(False)
 
@@ -230,12 +240,12 @@ class ScrcpyXessLauncher:
         self.txt_log.configure(state="disabled")
 
     def _build_settings_panel(self, parent: tk.Frame):
-        tk.Label(parent, text="3. Intel XeSS y Video", bg=PANEL, fg=FG, font=("Sans", 11, "bold")).pack(anchor="w", padx=12, pady=(10, 6))
+        tk.Label(parent, text="3. XeSS, Control ADB y Video", bg=PANEL, fg=FG, font=("Sans", 11, "bold")).pack(anchor="w", padx=12, pady=(8, 4))
 
         frm = tk.Frame(parent, bg=PANEL)
         frm.pack(fill="x", padx=12)
 
-        tk.Label(frm, text="Preset Reescalado XeSS:", bg=PANEL, fg=MUTED).pack(anchor="w", pady=(4, 2))
+        tk.Label(frm, text="Preset Reescalado XeSS:", bg=PANEL, fg=MUTED, font=("Sans", 9)).pack(anchor="w", pady=(1, 1))
         presets = [
             ("Off (Nativo 1.0x)", "off"),
             ("Ultra Quality (1.3x)", "ultra_quality"),
@@ -249,9 +259,9 @@ class ScrcpyXessLauncher:
         self.cmb_preset = ttk.Combobox(frm, values=[p[0] for p in presets], state="readonly")
         self.cmb_preset.set(self.preset_rev.get(self.xess_preset.get(), "Quality (1.5x)"))
         self.cmb_preset.bind("<<ComboboxSelected>>", self._on_preset_changed)
-        self.cmb_preset.pack(fill="x", pady=(0, 8))
+        self.cmb_preset.pack(fill="x", pady=(0, 4))
 
-        tk.Label(frm, text="Frame Generation (XeSS-FG DG2):", bg=PANEL, fg=MUTED).pack(anchor="w", pady=(2, 2))
+        tk.Label(frm, text="Frame Generation (XeSS-FG DG2):", bg=PANEL, fg=MUTED, font=("Sans", 9)).pack(anchor="w", pady=(1, 1))
         fg_opts = [
             ("Desactivado (1x real)", 1),
             ("2x (1 cuadro interp.)", 2),
@@ -263,50 +273,118 @@ class ScrcpyXessLauncher:
         self.cmb_fg = ttk.Combobox(frm, values=[o[0] for o in fg_opts], state="readonly")
         self.cmb_fg.set(self.fg_rev.get(cur_fg, "4x (3 cuadros interp.)"))
         self.cmb_fg.bind("<<ComboboxSelected>>", self._on_fg_changed)
-        self.cmb_fg.pack(fill="x", pady=(0, 6))
+        self.cmb_fg.pack(fill="x", pady=(0, 4))
 
-        ttk.Checkbutton(frm, text="Sockets nativos + Keymapper en vivo", variable=self.pipeline_mode).pack(anchor="w", pady=3)
+        # 2-column row: Perfil Juego + Modo CoDM (MP/BR)
+        prof_row = tk.Frame(frm, bg=PANEL)
+        prof_row.pack(fill="x", pady=(1, 4))
+        prof_left = tk.Frame(prof_row, bg=PANEL)
+        prof_left.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        tk.Label(prof_left, text="Perfil FG:", bg=PANEL, fg=MUTED, font=("Sans", 9)).pack(anchor="w")
+        prof_opts = [
+            ("CoDM (Anti-HUD)", "codm"),
+            ("Ultra Nitido", "sharp"),
+            ("Estandar", "standard"),
+        ]
+        self.prof_map = {label: val for label, val in prof_opts}
+        self.prof_rev = {val: label for label, val in prof_opts}
+        self.cmb_prof = ttk.Combobox(prof_left, values=[o[0] for o in prof_opts], state="readonly", width=15)
+        self.cmb_prof.set(self.prof_rev.get(self.fg_profile.get(), "CoDM (Anti-HUD)"))
+        self.cmb_prof.bind("<<ComboboxSelected>>", self._on_fg_profile_changed)
+        self.cmb_prof.pack(fill="x")
 
-        ttk.Separator(parent, orient="horizontal").pack(fill="x", padx=12, pady=10)
+        prof_right = tk.Frame(prof_row, bg=PANEL)
+        prof_right.pack(side="left", fill="x", expand=True, padx=(4, 0))
+        tk.Label(prof_right, text="HUD CoDM:", bg=PANEL, fg=MUTED, font=("Sans", 9)).pack(anchor="w")
+        cm_opts = [
+            ("Multijugador (MP)", "mp"),
+            ("Battle Royale (BR)", "br"),
+        ]
+        self.cm_map = {label: val for label, val in cm_opts}
+        self.cm_rev = {val: label for label, val in cm_opts}
+        self.cmb_cm = ttk.Combobox(prof_right, values=[o[0] for o in cm_opts], state="readonly", width=15)
+        self.cmb_cm.set(self.cm_rev.get(self.codm_mode.get(), "Multijugador (MP)"))
+        self.cmb_cm.bind("<<ComboboxSelected>>", self._on_codm_mode_changed)
+        self.cmb_cm.pack(fill="x")
+
+        tk.Label(frm, text="Backend de Control (Emulador):", bg=PANEL, fg=MUTED, font=("Sans", 9)).pack(anchor="w", pady=(1, 1))
+        ctrl_opts = [
+            ("Auto (scrcpy + respaldo ADB)", "auto"),
+            ("Solo scrcpy (baja latencia)", "scrcpy"),
+            ("Solo ADB persistente (shell)", "adb"),
+        ]
+        self.ctrl_map = {label: val for label, val in ctrl_opts}
+        self.ctrl_rev = {val: label for label, val in ctrl_opts}
+        self.cmb_ctrl = ttk.Combobox(frm, values=[o[0] for o in ctrl_opts], state="readonly")
+        self.cmb_ctrl.set(self.ctrl_rev.get(self.control_mode.get(), "Auto (scrcpy + respaldo ADB)"))
+        self.cmb_ctrl.bind("<<ComboboxSelected>>", self._on_control_mode_changed)
+        self.cmb_ctrl.pack(fill="x", pady=(0, 3))
+
+        ttk.Checkbutton(frm, text="Sockets nativos + Keymapper en vivo", variable=self.pipeline_mode).pack(anchor="w", pady=1)
+
+        ttk.Separator(parent, orient="horizontal").pack(fill="x", padx=12, pady=6)
 
         vid = tk.Frame(parent, bg=PANEL)
         vid.pack(fill="x", padx=12)
 
-        row_sz = tk.Frame(vid, bg=PANEL)
-        row_sz.pack(fill="x", pady=3)
-        tk.Label(row_sz, text="Max Size (px):", bg=PANEL, fg=MUTED).pack(side="left")
-        ttk.Combobox(row_sz, textvariable=self.max_size, values=[1280, 1600, 1920, 2560], width=8, state="readonly").pack(side="right")
+        row_v1 = tk.Frame(vid, bg=PANEL)
+        row_v1.pack(fill="x", pady=2)
+        tk.Label(row_v1, text="Size:", bg=PANEL, fg=MUTED, font=("Sans", 9)).pack(side="left")
+        ttk.Combobox(row_v1, textvariable=self.max_size, values=[1280, 1600, 1920, 2560], width=6, state="readonly").pack(side="left", padx=(4, 12))
+        tk.Label(row_v1, text="FPS:", bg=PANEL, fg=MUTED, font=("Sans", 9)).pack(side="left")
+        ttk.Combobox(row_v1, textvariable=self.max_fps, values=[30, 60, 90, 120, 144], width=5, state="readonly").pack(side="right")
 
-        row_fps = tk.Frame(vid, bg=PANEL)
-        row_fps.pack(fill="x", pady=3)
-        tk.Label(row_fps, text="Max FPS:", bg=PANEL, fg=MUTED).pack(side="left")
-        ttk.Combobox(row_fps, textvariable=self.max_fps, values=[30, 60, 90, 120, 144], width=8, state="readonly").pack(side="right")
+        row_v2 = tk.Frame(vid, bg=PANEL)
+        row_v2.pack(fill="x", pady=2)
+        tk.Label(row_v2, text="Mbps:", bg=PANEL, fg=MUTED, font=("Sans", 9)).pack(side="left")
+        ttk.Combobox(row_v2, textvariable=self.bitrate, values=[4, 8, 16, 24, 32, 48], width=6, state="readonly").pack(side="left", padx=(4, 12))
+        tk.Label(row_v2, text="Codec:", bg=PANEL, fg=MUTED, font=("Sans", 9)).pack(side="left")
+        ttk.Combobox(row_v2, textvariable=self.codec, values=["h264", "h265"], width=5, state="readonly").pack(side="right")
 
-        row_br = tk.Frame(vid, bg=PANEL)
-        row_br.pack(fill="x", pady=3)
-        tk.Label(row_br, text="Bitrate (Mbps):", bg=PANEL, fg=MUTED).pack(side="left")
-        ttk.Combobox(row_br, textvariable=self.bitrate, values=[4, 8, 16, 24, 32, 48], width=8, state="readonly").pack(side="right")
+        ttk.Checkbutton(vid, text="Sin audio (--no-audio)", variable=self.no_audio).pack(anchor="w", pady=(4, 0))
+        ttk.Checkbutton(vid, text="Apagar pantalla fisica del celular", variable=self.turn_screen_off).pack(anchor="w", pady=0)
+        ttk.Checkbutton(vid, text="Mantener pantalla despierta", variable=self.stay_awake).pack(anchor="w", pady=0)
 
-        row_cod = tk.Frame(vid, bg=PANEL)
-        row_cod.pack(fill="x", pady=3)
-        tk.Label(row_cod, text="Codec:", bg=PANEL, fg=MUTED).pack(side="left")
-        ttk.Combobox(row_cod, textvariable=self.codec, values=["h264", "h265"], width=8, state="readonly").pack(side="right")
+        ttk.Separator(parent, orient="horizontal").pack(fill="x", padx=12, pady=6)
 
-        ttk.Checkbutton(vid, text="Sin audio (--no-audio)", variable=self.no_audio).pack(anchor="w", pady=(8, 2))
-        ttk.Checkbutton(vid, text="Apagar pantalla fisica del celular", variable=self.turn_screen_off).pack(anchor="w", pady=2)
-        ttk.Checkbutton(vid, text="Mantener pantalla despierta", variable=self.stay_awake).pack(anchor="w", pady=2)
-
-        ttk.Separator(parent, orient="horizontal").pack(fill="x", padx=12, pady=10)
+        # Modo Diablo ADB Boost strip
+        diablo_box = tk.Frame(parent, bg=PANEL)
+        diablo_box.pack(fill="x", padx=12, pady=(0, 4))
+        self.btn_diablo = ttk.Button(
+            diablo_box,
+            text="MODO DIABLO (ADB)",
+            style="Danger.TButton",
+            command=lambda: self._run_diablo_action("boost"),
+        )
+        self.btn_diablo.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        self.btn_restore = ttk.Button(
+            diablo_box,
+            text="Restaurar",
+            command=lambda: self._run_diablo_action("restore"),
+        )
+        self.btn_restore.pack(side="left", padx=(0, 4))
+        self.btn_test_touch = ttk.Button(
+            diablo_box,
+            text="Probar Toque",
+            command=self._run_touch_test,
+        )
+        self.btn_test_touch.pack(side="left")
+        self.lbl_diablo = tk.Label(
+            parent,
+            text="Cierra apps en 2do plano (protege CoDM) y quita animaciones.",
+            bg=PANEL, fg=MUTED, font=("Sans", 8), justify="left", wraplength=330
+        )
+        self.lbl_diablo.pack(anchor="w", padx=12, pady=(0, 4))
 
         self.btn_game_mode = ttk.Button(
             parent,
             text="Capturar Teclado/Raton (Control en vivo)",
             command=self._toggle_game_capture,
         )
-        self.btn_game_mode.pack(fill="x", padx=12, pady=4)
+        self.btn_game_mode.pack(fill="x", padx=12, pady=3)
         tk.Label(
             parent,
-            text="Haz clic arriba o presiona ESC para soltar.\nUsa TAB (o tecla Aim) para rotar camara.",
+            text="En ventana celular: F2 abre barra (+TECLA/+DISPARO/+APUNTAR/+MIRA/+WASD).\nClick vacio + tecla mapea al instante | Doble click reasigna.",
             bg=PANEL, fg=MUTED, font=("Sans", 8), justify="left"
         ).pack(anchor="w", padx=12)
 
@@ -314,20 +392,23 @@ class ScrcpyXessLauncher:
         hdr = tk.Frame(parent, bg=PANEL)
         hdr.pack(fill="x", padx=12, pady=(10, 4))
 
-        tk.Label(hdr, text="4. Mapeo de Teclas sobre Pantalla del Celular", bg=PANEL, fg=FG, font=("Sans", 11, "bold")).pack(side="left")
+        tk.Label(hdr, text="4. Mapeo Emulador (Teclas + Raton)", bg=PANEL, fg=FG, font=("Sans", 11, "bold")).pack(side="left")
 
-        ttk.Button(hdr, text="Cargar Perfil", command=self._load_profile_dialog).pack(side="right", padx=3)
-        ttk.Button(hdr, text="Guardar Perfil", command=self._save_profile_dialog).pack(side="right", padx=3)
-        ttk.Button(hdr, text="Vertical / Horizontal", command=self._toggle_orientation).pack(side="right", padx=3)
+        ttk.Button(hdr, text="Cargar Perfil", command=self._load_profile_dialog).pack(side="right", padx=2)
+        ttk.Button(hdr, text="Guardar Perfil", command=self._save_profile_dialog).pack(side="right", padx=2)
+        ttk.Button(hdr, text="Vertical / Horiz.", command=self._toggle_orientation).pack(side="right", padx=2)
+        ttk.Button(hdr, text="Preset CoDM", style="Accent.TButton", command=self._load_codm_preset).pack(side="right", padx=4)
 
         tools = tk.Frame(parent, bg=PANEL_ALT)
         tools.pack(fill="x", padx=12, pady=4)
 
-        ttk.Radiobutton(tools, text="Mover / Editar", variable=self.active_tool, value="select").pack(side="left", padx=8, pady=5)
-        ttk.Radiobutton(tools, text="+ Tecla (Tap)", variable=self.active_tool, value="tap").pack(side="left", padx=8, pady=5)
-        ttk.Radiobutton(tools, text="+ Joystick WASD", variable=self.active_tool, value="dpad").pack(side="left", padx=8, pady=5)
-        ttk.Radiobutton(tools, text="+ Camara / Aim", variable=self.active_tool, value="aim").pack(side="left", padx=8, pady=5)
-        ttk.Button(tools, text="Eliminar seleccionado", command=self._delete_selected_binding).pack(side="right", padx=8, pady=4)
+        ttk.Radiobutton(tools, text="Mover / Editar", variable=self.active_tool, value="select").pack(side="left", padx=6, pady=5)
+        ttk.Radiobutton(tools, text="+ Tecla / Raton", variable=self.active_tool, value="tap").pack(side="left", padx=6, pady=5)
+        ttk.Radiobutton(tools, text="+ WASD", variable=self.active_tool, value="dpad").pack(side="left", padx=6, pady=5)
+        ttk.Radiobutton(tools, text="+ Aim", variable=self.active_tool, value="aim").pack(side="left", padx=6, pady=5)
+        ttk.Button(tools, text="Eliminar", command=self._delete_selected_binding).pack(side="right", padx=6, pady=4)
+        ttk.Button(tools, text="Overlay (F1)", command=lambda: self._send_core_cmd("TOGGLE_OVERLAY")).pack(side="right", padx=2, pady=4)
+        ttk.Button(tools, text="Mapear encima (F2)", style="Accent.TButton", command=lambda: self._send_core_cmd("TOGGLE_EDIT")).pack(side="right", padx=4, pady=4)
 
         canvas_wrap = tk.Frame(parent, bg="#0b0e13")
         canvas_wrap.pack(fill="both", expand=True, padx=12, pady=(4, 10))
@@ -339,6 +420,10 @@ class ScrcpyXessLauncher:
         self.canvas.bind("<B1-Motion>", self._on_canvas_drag)
         self.canvas.bind("<ButtonRelease-1>", self._on_canvas_release)
         self.canvas.bind("<Double-Button-1>", self._on_canvas_double_click)
+        self.canvas.bind("<Button-2>", lambda _e: self._on_mouse_btn("MMB", True))
+        self.canvas.bind("<ButtonRelease-2>", lambda _e: self._on_mouse_btn("MMB", False))
+        self.canvas.bind("<Button-3>", lambda _e: self._on_mouse_btn("RMB", True))
+        self.canvas.bind("<ButtonRelease-3>", lambda _e: self._on_mouse_btn("RMB", False))
 
         # Live keyboard & mouse capture bindings
         self.root.bind("<KeyPress>", self._on_key_press)
@@ -356,6 +441,21 @@ class ScrcpyXessLauncher:
             val = self.fg_map[label]
             self.fg_mult.set(val)
             self.frame_gen.set(val > 1)
+
+    def _on_fg_profile_changed(self, _e=None):
+        label = self.cmb_prof.get()
+        if label in self.prof_map:
+            self.fg_profile.set(self.prof_map[label])
+
+    def _on_codm_mode_changed(self, _e=None):
+        label = self.cmb_cm.get()
+        if label in self.cm_map:
+            self.codm_mode.set(self.cm_map[label])
+
+    def _on_control_mode_changed(self, _e=None):
+        label = self.cmb_ctrl.get()
+        if label in self.ctrl_map:
+            self.control_mode.set(self.ctrl_map[label])
 
     def _ensure_c_core_ready(self):
         if not os.path.isfile(CORE_BIN):
@@ -508,6 +608,11 @@ class ScrcpyXessLauncher:
             cmd.extend(["--frame-gen", "--fg-mult", str(self.fg_mult.get())])
         else:
             cmd.extend(["--fg-mult", "1"])
+        cmd.extend([
+            "--fg-profile", self.fg_profile.get(),
+            "--codm-mode", self.codm_mode.get(),
+            "--control-mode", self.control_mode.get(),
+        ])
         if self.pipeline_mode.get():
             cmd.append("--pipeline-mode")
         if self.no_audio.get():
@@ -552,7 +657,16 @@ class ScrcpyXessLauncher:
         if not proc or not proc.stdout:
             return
         for line in proc.stdout:
-            self.log_queue.put(line.rstrip("\r\n"))
+            clean = line.rstrip("\r\n")
+            self.log_queue.put(clean)
+            if clean.startswith("[Keymap] SAVED "):
+                saved_path = clean[len("[Keymap] SAVED "):].strip()
+                if saved_path and os.path.isfile(saved_path):
+                    def _sync_ui(p=saved_path):
+                        self.keymap_path = p
+                        self._load_keymap_file(p)
+                        self._redraw_canvas()
+                    self.root.after(0, _sync_ui)
         self.log_queue.put("[SESSION] Proceso finalizado.")
         self.session_proc = None
         self.root.after(0, self._update_start_button_state)
@@ -610,6 +724,12 @@ class ScrcpyXessLauncher:
             self.pressed_keys.discard(key)
             self._send_core_cmd(f"KEY_UP {key}")
 
+    def _on_mouse_btn(self, btn_name: str, is_down: bool):
+        if not self.game_capture_active:
+            return
+        cmd = "MOUSE_BUTTON_DOWN" if is_down else "MOUSE_BUTTON_UP"
+        self._send_core_cmd(f"{cmd} {btn_name}")
+
     def _on_canvas_motion(self, event):
         if not self.game_capture_active:
             return
@@ -620,6 +740,121 @@ class ScrcpyXessLauncher:
                 self._send_core_cmd(f"MOUSE_DELTA {dx:.1f} {dy:.1f}")
         self.last_mouse_x = event.x
         self.last_mouse_y = event.y
+
+    def _run_diablo_action(self, action: str):
+        dev = self._get_selected_device()
+        if not dev or not dev.get("ready"):
+            messagebox.showwarning("Dispositivo no listo", "Conecta un celular con depuracion USB autorizada.")
+            return
+        if not os.path.isfile(CORE_BIN):
+            self._log("[Modo Diablo] Nucleo C no compilado.")
+            return
+
+        flag = "--diablo-boost" if action == "boost" else "--diablo-restore"
+        label = "MODO DIABLO" if action == "boost" else "Restaurar Celular"
+        self.btn_diablo.configure(state="disabled")
+        self.btn_restore.configure(state="disabled")
+        self.lbl_diablo.configure(text=f"Ejecutando {label} via ADB...", fg=WARN)
+        self._log(f"[{label}] Ejecutando en {dev['serial']}...")
+
+        def worker():
+            try:
+                cmd = [
+                    CORE_BIN, flag,
+                    "--scrcpy-dir", self.scrcpy_dir.get().strip(),
+                    "--serial", dev["serial"],
+                ]
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
+                data = json.loads(res.stdout) if res.stdout.strip().startswith("{") else {}
+                ok = bool(data.get("ok"))
+                rb = data.get("ram_before_mb", -1)
+                ra = data.get("ram_after_mb", -1)
+                apps = data.get("apps_stopped", 0)
+                notes = data.get("notes", res.stderr.strip() or "Sin respuesta")
+                if rb >= 0 and ra >= 0:
+                    delta = ra - rb
+                    summary = f"{notes} | RAM: {rb}->{ra} MB ({delta:+d} MB) | Apps cerradas: {apps}"
+                else:
+                    summary = f"{notes} | Apps cerradas: {apps}"
+                self._log(f"[{label}] {summary}")
+                def finish_ui():
+                    self.btn_diablo.configure(state="normal")
+                    self.btn_restore.configure(state="normal")
+                    color = SUCCESS if ok else DANGER
+                    short = (
+                        f"OK: {apps} apps cerradas ({ra - rb:+d} MB)" if (ok and action == "boost" and rb >= 0 and ra >= 0)
+                        else (f"OK: {apps} apps cerradas" if (ok and action == "boost")
+                              else ("Celular restaurado a valores normales." if ok else "Error ejecutando ADB."))
+                    )
+                    self.lbl_diablo.configure(text=short, fg=color)
+                self.root.after(0, finish_ui)
+            except Exception as exc:
+                self._log(f"[{label}] Error: {exc}")
+                def err_ui():
+                    self.btn_diablo.configure(state="normal")
+                    self.btn_restore.configure(state="normal")
+                    self.lbl_diablo.configure(text=f"Error: {exc}", fg=DANGER)
+                self.root.after(0, err_ui)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _run_touch_test(self):
+        dev = self._get_selected_device()
+        if not dev or not dev.get("ready"):
+            messagebox.showwarning("Dispositivo no listo", "Conecta un celular con depuracion USB autorizada.")
+            return
+        if not os.path.isfile(CORE_BIN):
+            self._log("[Probar Toque] Nucleo C no compilado.")
+            return
+
+        self.btn_test_touch.configure(state="disabled")
+        self.lbl_diablo.configure(text="Probando inyeccion tactil ADB...", fg=WARN)
+        self._log(f"[Probar Toque] Enviando tap de prueba ADB a {dev['serial']}...")
+
+        def worker():
+            try:
+                cmd = [
+                    CORE_BIN, "--test-touch",
+                    "--scrcpy-dir", self.scrcpy_dir.get().strip(),
+                    "--serial", dev["serial"],
+                ]
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+                data = json.loads(res.stdout) if res.stdout.strip().startswith("{") else {}
+                ok = bool(data.get("ok"))
+                msg = data.get("message", res.stderr.strip() or "Sin respuesta")
+                self._log(f"[Probar Toque] {'OK' if ok else 'BLOQUEADO'}: {msg}")
+
+                def finish_ui():
+                    self.btn_test_touch.configure(state="normal")
+                    self.lbl_diablo.configure(
+                        text="Toque ADB OK: el celular acepta clicks." if ok else "BLOQUEADO: Activa Depuracion USB (Ajustes de seguridad).",
+                        fg=SUCCESS if ok else DANGER,
+                    )
+                self.root.after(0, finish_ui)
+            except Exception as exc:
+                self._log(f"[Probar Toque] Error: {exc}")
+
+                def err_ui():
+                    self.btn_test_touch.configure(state="normal")
+                    self.lbl_diablo.configure(text=f"Error prueba toque: {exc}", fg=DANGER)
+                self.root.after(0, err_ui)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _load_codm_preset(self):
+        if os.path.isfile(CODM_KEYMAP_PATH):
+            self.keymap_path = CODM_KEYMAP_PATH
+            self._load_keymap_file(CODM_KEYMAP_PATH)
+            self.orientation.set("landscape")
+            self.fg_profile.set("codm")
+            self.cmb_prof.set(self.prof_rev.get("codm", "CoDM (Anti-HUD)"))
+            self._redraw_canvas()
+            self._save_config()
+            if self.session_proc is not None:
+                self._send_core_cmd(f"RELOAD_KEYMAP {CODM_KEYMAP_PATH}")
+            self._log(f"[Keymap] Preset CoDM Emulador cargado ({len(self.bindings)} controles: WASD, TAB Aim, LMB, RMB...).")
+        else:
+            messagebox.showerror("Preset no encontrado", f"No existe {CODM_KEYMAP_PATH}")
 
     # --- Visual Keymapper Canvas ---
     def _phone_rect(self):
@@ -706,6 +941,7 @@ class ScrcpyXessLauncher:
 
     def _on_canvas_click(self, event):
         if self.game_capture_active:
+            self._on_mouse_btn("LMB", True)
             return
         x0, y0, pw, ph = self._phone_rect()
         if not (x0 <= event.x <= x0 + pw and y0 <= event.y <= y0 + ph):
@@ -723,10 +959,14 @@ class ScrcpyXessLauncher:
             return
 
         if tool == "tap":
-            key = simpledialog.askstring("Asignar Tecla", "Tecla fisica (ej. SPACE, E, F, 1):", parent=self.root)
+            key = simpledialog.askstring(
+                "Asignar Tecla / Boton Raton",
+                "Tecla o boton (ej. SPACE, E, R, LMB, RMB, MMB, MOUSE4, MOUSE5):",
+                parent=self.root,
+            )
             if not key:
                 return
-            label = simpledialog.askstring("Etiqueta", "Nombre de accion (ej. Saltar):", parent=self.root) or key.upper()
+            label = simpledialog.askstring("Etiqueta", "Nombre de accion (ej. Disparar):", parent=self.root) or key.upper()
             self.bindings.append({"type": "tap", "label": label, "key": key.strip().upper(), "nx": round(nx, 3), "ny": round(ny, 3)})
         elif tool == "dpad":
             self.bindings.append({
@@ -756,6 +996,9 @@ class ScrcpyXessLauncher:
         self._redraw_canvas()
 
     def _on_canvas_release(self, _event):
+        if self.game_capture_active:
+            self._on_mouse_btn("LMB", False)
+            return
         if self.drag_idx is not None:
             self._save_keymap_file(self.keymap_path)
             self.drag_idx = None

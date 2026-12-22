@@ -2,6 +2,7 @@
 #define SCRCPY_XESS_PROTO_H
 
 #include "common.h"
+#include "adb_boost.h"
 #include <sys/types.h>
 
 #define SC_CONTROL_MSG_TYPE_INJECT_KEYCODE 0
@@ -29,6 +30,11 @@ typedef struct {
     uint32_t scid;
     int local_port;
     bool active;
+    bool scrcpy_inject_denied;
+    bool adb_inject_warned;
+    uint32_t touch_sent_count;
+    int control_mode; /* 0 = auto (scrcpy + ADB fallback), 1 = scrcpy, 2 = adb */
+    AdbInputPipe adb_pipe;
     char adb_bin[SX_MAX_PATH];
     char serial[128];
 } ScrcpySession;
@@ -43,6 +49,11 @@ size_t sx_serialize_touch_event(uint8_t *buf, size_t buf_size,
 size_t sx_serialize_keycode_event(uint8_t *buf, size_t buf_size,
                                   uint8_t action, int32_t keycode,
                                   uint32_t repeat, uint32_t metastate);
+
+bool sx_scrcpy_has_control(const ScrcpySession *sess);
+void sx_scrcpy_drain_server_logs(ScrcpySession *sess);
+void sx_scrcpy_drain_control_in(ScrcpySession *sess);
+bool sx_scrcpy_test_adb_touch(const char *adb_bin, const char *serial, char *out_msg, size_t msg_size);
 
 bool sx_scrcpy_send_touch(ScrcpySession *sess, uint8_t action, uint64_t pointer_id,
                           int32_t x, int32_t y, uint16_t pressure);

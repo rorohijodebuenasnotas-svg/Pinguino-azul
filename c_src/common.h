@@ -94,6 +94,9 @@ typedef struct {
     XessPreset xess_preset;
     bool enable_frame_gen;
     int fg_multiplier;
+    int fg_profile;     /* 0 = standard, 1 = codm, 2 = sharp */
+    int codm_hud_mode;  /* 0 = MP (Multijugador), 1 = BR (Battle Royale) */
+    int control_mode;   /* 0 = auto (scrcpy + ADB fallback), 1 = scrcpy, 2 = adb */
     bool pipeline_mode;
     bool no_audio;
     bool turn_screen_off;

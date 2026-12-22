@@ -63,7 +63,7 @@ typedef struct {
 
 bool sx_dg2_vk_init(Dg2VulkanCompute *vk, int in_w, int in_h, int out_w, int out_h, float sharpness);
 bool sx_dg2_vk_upload_frame(Dg2VulkanCompute *vk, const uint8_t *curr_rgba);
-bool sx_dg2_vk_interp_and_upscale(Dg2VulkanCompute *vk, float alpha, uint8_t *out_rgba);
+bool sx_dg2_vk_interp_and_upscale(Dg2VulkanCompute *vk, float alpha, uint32_t fg_flags, uint8_t *out_rgba);
 bool sx_dg2_vk_upscale_current(Dg2VulkanCompute *vk, uint8_t *out_rgba);
 bool sx_dg2_vk_run_upscale(Dg2VulkanCompute *vk, const uint8_t *in_rgba, uint8_t *out_rgba);
 bool sx_dg2_vk_run_fg_and_upscale(Dg2VulkanCompute *vk,

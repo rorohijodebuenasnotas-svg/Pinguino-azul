@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -98,21 +99,152 @@ static bool recv_exact(int fd, uint8_t *data, size_t len) {
     return true;
 }
 
+bool sx_scrcpy_has_control(const ScrcpySession *sess) {
+    if (!sess) return false;
+    if (sess->control_mode == 2) {
+        return sess->adb_pipe.active || (sess->adb_bin[0] && sess->serial[0]);
+    }
+    if (sess->control_mode == 1) {
+        return sess->control_fd >= 0;
+    }
+    /* auto mode: scrcpy socket preferred, ADB persistent pipe fallback */
+    return (sess->control_fd >= 0) || sess->adb_pipe.active ||
+           (sess->adb_bin[0] && sess->serial[0]);
+}
+
+static bool ensure_adb_pipe(ScrcpySession *sess) {
+    if (!sess) return false;
+    if (sess->adb_pipe.active && sess->adb_pipe.write_fd >= 0) return true;
+    if (sess->adb_bin[0] && sess->serial[0]) {
+        return sx_adb_pipe_start(&sess->adb_pipe, sess->adb_bin, sess->serial);
+    }
+    return false;
+}
+
+void sx_scrcpy_drain_control_in(ScrcpySession *sess) {
+    if (!sess || sess->control_fd < 0) return;
+    uint8_t sink[512];
+    for (int i = 0; i < 4; i++) {
+        ssize_t n = recv(sess->control_fd, sink, sizeof(sink), MSG_DONTWAIT);
+        if (n <= 0) break;
+    }
+}
+
+void sx_scrcpy_drain_server_logs(ScrcpySession *sess) {
+    if (!sess || sess->server_log_fd < 0) return;
+    char buf[1024];
+    ssize_t n;
+    while ((n = read(sess->server_log_fd, buf, sizeof(buf) - 1)) > 0) {
+        buf[n] = '\0';
+        fprintf(stderr, "[scrcpy-server] %s", buf);
+        if (!sess->scrcpy_inject_denied &&
+            (strstr(buf, "INJECT_EVENTS") != NULL ||
+             strstr(buf, "Security settings") != NULL ||
+             strstr(buf, "Injecting input") != NULL)) {
+            sess->scrcpy_inject_denied = true;
+            fprintf(stderr,
+                    "[AVISO Xiaomi/HyperOS] El celular RECHAZO el toque via scrcpy (falta permiso INJECT_EVENTS).\n"
+                    "[AVISO] En Xiaomi hay DOS opciones: 'Depuracion USB' Y 'Depuracion USB (Ajustes de seguridad)' (requiere cuenta Mi + SIM al activarla).\n"
+                    "[Control] Intentando respaldo automatico via ADB persistente...\n");
+        }
+        fflush(stderr);
+    }
+}
+
+bool sx_scrcpy_test_adb_touch(const char *adb_bin, const char *serial, char *out_msg, size_t msg_size) {
+    if (!out_msg || msg_size == 0) return false;
+    out_msg[0] = '\0';
+    if (!adb_bin || !adb_bin[0] || !serial || !serial[0]) {
+        snprintf(out_msg, msg_size, "Falta adb o serial del dispositivo.");
+        return false;
+    }
+    char cmd[SX_MAX_PATH * 2];
+    snprintf(cmd, sizeof(cmd), "\"%s\" -s \"%s\" shell input tap 10 10 2>&1", adb_bin, serial);
+    FILE *fp = popen(cmd, "r");
+    if (!fp) {
+        snprintf(out_msg, msg_size, "No se pudo ejecutar adb.");
+        return false;
+    }
+    char buf[1024] = {0};
+    size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+    buf[n] = '\0';
+    int rc = pclose(fp);
+    if (rc == 0 && strstr(buf, "INJECT_EVENTS") == NULL && strstr(buf, "SecurityException") == NULL) {
+        snprintf(out_msg, msg_size, "OK: El celular acepto el toque por ADB (input tap 10 10).");
+        return true;
+    }
+    if (strstr(buf, "INJECT_EVENTS") != NULL || strstr(buf, "SecurityException") != NULL) {
+        snprintf(out_msg, msg_size,
+                 "BLOQUEADO POR XIAOMI/ANDROID: falta 'Depuracion USB (Ajustes de seguridad)' (INJECT_EVENTS).");
+    } else {
+        snprintf(out_msg, msg_size, "Error ADB (rc=%d): %s", rc, buf[0] ? buf : "sin salida");
+    }
+    return false;
+}
+
 bool sx_scrcpy_send_touch(ScrcpySession *sess, uint8_t action, uint64_t pointer_id,
                           int32_t x, int32_t y, uint16_t pressure) {
-    if (!sess || sess->control_fd < 0) return false;
-    uint8_t pkt[32];
-    size_t len = sx_serialize_touch_event(pkt, sizeof(pkt), action, pointer_id,
-                                          x, y, sess->screen_w, sess->screen_h,
-                                          pressure, 0, 0);
-    return len == 32 && send_all(sess->control_fd, pkt, len);
+    if (!sess) return false;
+    sx_scrcpy_drain_control_in(sess);
+    sx_scrcpy_drain_server_logs(sess);
+
+    int32_t max_x = (sess->screen_w > 0) ? ((int32_t)sess->screen_w - 1) : 1079;
+    int32_t max_y = (sess->screen_h > 0) ? ((int32_t)sess->screen_h - 1) : 2399;
+    if (x < 0) x = 0; else if (x > max_x) x = max_x;
+    if (y < 0) y = 0; else if (y > max_y) y = max_y;
+
+    bool try_scrcpy = (sess->control_mode != 2) && (sess->control_fd >= 0) && !sess->scrcpy_inject_denied;
+    if (try_scrcpy) {
+        uint8_t pkt[32];
+        size_t len = sx_serialize_touch_event(pkt, sizeof(pkt), action, pointer_id,
+                                              x, y, sess->screen_w, sess->screen_h,
+                                              pressure, 0, 0);
+        if (len == 32 && send_all(sess->control_fd, pkt, len)) {
+            sess->touch_sent_count++;
+            if (sess->touch_sent_count == 1) {
+                printf("[Touch] Enviando toques via scrcpy (%dx%d -> %d,%d).\n",
+                       (int)sess->screen_w, (int)sess->screen_h, (int)x, (int)y);
+                fflush(stdout);
+            }
+            return true;
+        }
+        fprintf(stderr, "[Touch error] Socket de control scrcpy fallo (%s).\n", strerror(errno));
+        fflush(stderr);
+        if (sess->control_mode == 1) return false;
+    }
+    if (sess->control_mode == 2 || sess->control_mode == 0) {
+        if (ensure_adb_pipe(sess)) {
+            if (!sess->adb_inject_warned) {
+                sess->adb_inject_warned = true;
+                printf("[Touch] Enviando toques via ADB persistente (%d,%d).\n", (int)x, (int)y);
+                fflush(stdout);
+            }
+            return sx_adb_pipe_dispatch_touch(&sess->adb_pipe, action, pointer_id, x, y);
+        }
+    }
+    return false;
 }
 
 bool sx_scrcpy_send_keycode(ScrcpySession *sess, uint8_t action, int32_t keycode) {
-    if (!sess || sess->control_fd < 0) return false;
-    uint8_t pkt[14];
-    size_t len = sx_serialize_keycode_event(pkt, sizeof(pkt), action, keycode, 0, 0);
-    return len == 14 && send_all(sess->control_fd, pkt, len);
+    if (!sess) return false;
+    sx_scrcpy_drain_control_in(sess);
+    sx_scrcpy_drain_server_logs(sess);
+
+    bool try_scrcpy = (sess->control_mode != 2) && (sess->control_fd >= 0) && !sess->scrcpy_inject_denied;
+    if (try_scrcpy) {
+        uint8_t pkt[14];
+        size_t len = sx_serialize_keycode_event(pkt, sizeof(pkt), action, keycode, 0, 0);
+        if (len == 14 && send_all(sess->control_fd, pkt, len)) {
+            return true;
+        }
+        if (sess->control_mode == 1) return false;
+    }
+    if ((sess->control_mode == 2 || sess->control_mode == 0) && action == AKEY_EVENT_ACTION_DOWN) {
+        if (ensure_adb_pipe(sess)) {
+            return sx_adb_pipe_keyevent(&sess->adb_pipe, keycode);
+        }
+    }
+    return false;
 }
 
 bool sx_scrcpy_set_screen_power_mode(ScrcpySession *sess, uint8_t mode) {
@@ -247,6 +379,8 @@ bool sx_scrcpy_start_native_session(ScrcpySession *sess, const PathProbeResult *
     sess->server_log_fd = -1;
     sess->server_pid = -1;
     sess->scrcpy_pid = -1;
+    sess->control_mode = cfg ? cfg->control_mode : 0;
+    sx_adb_pipe_init(&sess->adb_pipe);
 
     if (!probe || !probe->has_scrcpy_server || !probe->adb_bin_path[0] || !cfg->device_serial[0]) {
         fprintf(stderr, "[scrcpy] Faltan scrcpy-server, adb o serial del dispositivo.\n");
@@ -333,6 +467,11 @@ bool sx_scrcpy_start_native_session(ScrcpySession *sess, const PathProbeResult *
         sx_scrcpy_stop_session(sess);
         return false;
     }
+    {
+        int one = 1;
+        setsockopt(sess->video_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        setsockopt(sess->control_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    }
 
     /* 5. Read 64B device name + 4B codec + 4B width + 4B height */
     uint8_t hdr[76];
@@ -351,6 +490,14 @@ bool sx_scrcpy_start_native_session(ScrcpySession *sess, const PathProbeResult *
     if (sess->screen_w == 0) sess->screen_w = 1080;
     if (sess->screen_h == 0) sess->screen_h = 2400;
     sess->active = true;
+    if (sess->control_mode == 2) {
+        if (sx_adb_pipe_start(&sess->adb_pipe, sess->adb_bin, sess->serial)) {
+            printf("[Control] Modo ADB persistente activo para %s.\n", sess->serial);
+        } else {
+            fprintf(stderr, "[Control] No se pudo iniciar pipe ADB persistente.\n");
+        }
+        fflush(stdout);
+    }
     drain_server_logs(sess->server_log_fd);
     return true;
 }
@@ -363,6 +510,8 @@ bool sx_scrcpy_launch_binary(ScrcpySession *sess, const PathProbeResult *probe,
     sess->server_log_fd = -1;
     sess->server_pid = -1;
     sess->scrcpy_pid = -1;
+    sess->control_mode = cfg ? cfg->control_mode : 0;
+    sx_adb_pipe_init(&sess->adb_pipe);
 
     if (!probe || !probe->has_scrcpy_bin || !cfg->device_serial[0]) return false;
 
@@ -415,6 +564,7 @@ bool sx_scrcpy_launch_binary(ScrcpySession *sess, const PathProbeResult *probe,
 
 void sx_scrcpy_stop_session(ScrcpySession *sess) {
     if (!sess) return;
+    sx_adb_pipe_stop(&sess->adb_pipe);
     if (sess->video_fd >= 0) {
         close(sess->video_fd);
         sess->video_fd = -1;

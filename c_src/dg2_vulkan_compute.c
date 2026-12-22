@@ -489,7 +489,7 @@ bool sx_dg2_vk_upload_frame(Dg2VulkanCompute *vk, const uint8_t *curr_rgba) {
     return true;
 }
 
-bool sx_dg2_vk_interp_and_upscale(Dg2VulkanCompute *vk, float alpha, uint8_t *out_rgba) {
+bool sx_dg2_vk_interp_and_upscale(Dg2VulkanCompute *vk, float alpha, uint32_t fg_flags, uint8_t *out_rgba) {
     if (!vk || !vk->initialized || !out_rgba) return false;
     size_t out_bytes = (size_t)vk->out_w * (size_t)vk->out_h * 4;
 
@@ -503,9 +503,9 @@ bool sx_dg2_vk_interp_and_upscale(Dg2VulkanCompute *vk, float alpha, uint8_t *ou
         return false;
     }
 
-    /* Pass 1: Motion-compensated interpolation prev -> curr into buf_mid */
+    /* Pass 1: Bilateral CoDM-tuned motion-compensated interpolation prev -> curr into buf_mid */
     PushParams pc_fg = {(uint32_t)vk->in_w, (uint32_t)vk->in_h,
-                        (uint32_t)vk->in_w, (uint32_t)vk->in_h, alpha, 0};
+                        (uint32_t)vk->in_w, (uint32_t)vk->in_h, alpha, fg_flags};
     uint32_t fgx = (uint32_t)((vk->in_w + 15) / 16);
     uint32_t fgy = (uint32_t)((vk->in_h + 15) / 16);
     g_vk.CmdBindPipeline(vk->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, vk->pipe_interp);
@@ -604,7 +604,7 @@ bool sx_dg2_vk_run_fg_and_upscale(Dg2VulkanCompute *vk,
     memcpy(vk->map_inA, prev_rgba, in_bytes);
     memcpy(vk->map_inB, curr_rgba, in_bytes);
     vk->curr_slot = 1;
-    if (out_mid_upscaled && !sx_dg2_vk_interp_and_upscale(vk, alpha, out_mid_upscaled)) {
+    if (out_mid_upscaled && !sx_dg2_vk_interp_and_upscale(vk, alpha, 1u, out_mid_upscaled)) {
         return false;
     }
     if (out_curr_upscaled && !sx_dg2_vk_upscale_current(vk, out_curr_upscaled)) {

@@ -2,10 +2,12 @@
 #include "video_pipeline.h"
 #include "adb_monitor.h"
 #include "dg2_vulkan_compute.h"
+#include "overlay_draw.h"
 
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -32,6 +34,7 @@
 #define SX_SDL_MOUSEMOTION 0x400u
 #define SX_SDL_MOUSEBUTTONDOWN 0x401u
 #define SX_SDL_MOUSEBUTTONUP 0x402u
+#define SX_SDL_MOUSEWHEEL 0x403u
 
 typedef struct {
     void *lib;
@@ -46,12 +49,17 @@ typedef struct {
     void (*DestroyTexture)(void *tex);
     int (*UpdateTexture)(void *tex, const void *rect, const void *pixels, int pitch);
     int (*SetRenderDrawColor)(void *ren, uint8_t r, uint8_t g, uint8_t b, uint8_t a);
+    int (*SetRenderDrawBlendMode)(void *ren, int blendMode);
+    int (*RenderFillRect)(void *ren, const SxSdlRect *rect);
+    int (*RenderDrawRect)(void *ren, const SxSdlRect *rect);
+    int (*RenderDrawLine)(void *ren, int x1, int y1, int x2, int y2);
     int (*RenderClear)(void *ren);
     int (*RenderCopy)(void *ren, void *tex, const void *srcrect, const void *dstrect);
     void (*RenderPresent)(void *ren);
     int (*PollEvent)(void *event);
     const char *(*GetKeyName)(int32_t key);
     int (*SetRelativeMouseMode)(int enabled);
+    uint32_t (*GetMouseState)(int *x, int *y);
     const char *(*GetError)(void);
 } Sdl2Api;
 
@@ -78,12 +86,17 @@ static bool load_sdl2(Sdl2Api *s) {
     s->DestroyTexture = (void (*)(void *))dlsym(s->lib, "SDL_DestroyTexture");
     s->UpdateTexture = (int (*)(void *, const void *, const void *, int))dlsym(s->lib, "SDL_UpdateTexture");
     s->SetRenderDrawColor = (int (*)(void *, uint8_t, uint8_t, uint8_t, uint8_t))dlsym(s->lib, "SDL_SetRenderDrawColor");
+    s->SetRenderDrawBlendMode = (int (*)(void *, int))dlsym(s->lib, "SDL_SetRenderDrawBlendMode");
+    s->RenderFillRect = (int (*)(void *, const SxSdlRect *))dlsym(s->lib, "SDL_RenderFillRect");
+    s->RenderDrawRect = (int (*)(void *, const SxSdlRect *))dlsym(s->lib, "SDL_RenderDrawRect");
+    s->RenderDrawLine = (int (*)(void *, int, int, int, int))dlsym(s->lib, "SDL_RenderDrawLine");
     s->RenderClear = (int (*)(void *))dlsym(s->lib, "SDL_RenderClear");
     s->RenderCopy = (int (*)(void *, void *, const void *, const void *))dlsym(s->lib, "SDL_RenderCopy");
     s->RenderPresent = (void (*)(void *))dlsym(s->lib, "SDL_RenderPresent");
     s->PollEvent = (int (*)(void *))dlsym(s->lib, "SDL_PollEvent");
     s->GetKeyName = (const char *(*)(int32_t))dlsym(s->lib, "SDL_GetKeyName");
     s->SetRelativeMouseMode = (int (*)(int))dlsym(s->lib, "SDL_SetRelativeMouseMode");
+    s->GetMouseState = (uint32_t (*)(int *, int *))dlsym(s->lib, "SDL_GetMouseState");
     s->GetError = (const char *(*)(void))dlsym(s->lib, "SDL_GetError");
 
     return s->Init && s->Quit && s->CreateWindow && s->CreateRenderer &&
@@ -241,7 +254,28 @@ static void normalize_sdl_key(const char *sdl_name, char *out, size_t out_size) 
     }
 }
 
-static void check_stdin_commands(KeymapState *km, ScrcpySession *sess, volatile bool *stop_flag) {
+static void overlay_toast(SxOverlayState *ov, const char *msg) {
+    if (!ov || !msg) return;
+    sx_safe_strcpy(ov->toast, sizeof(ov->toast), msg);
+    ov->toast_until_ms = now_ms() + 2000.0;
+}
+
+static void save_keymap_and_notify(const KeymapState *km, const char *path,
+                                   int in_w, int in_h, SxOverlayState *ov) {
+    if (!path || !path[0]) return;
+    if (sx_keymap_save_json(km, path, in_w, in_h)) {
+        printf("[Keymap] SAVED %s\n", path);
+        fflush(stdout);
+        overlay_toast(ov, "MAPA GUARDADO EN PANTALLA");
+    } else {
+        overlay_toast(ov, "ERROR GUARDANDO PERFIL JSON");
+    }
+}
+
+static void check_stdin_commands(KeymapState *km, ScrcpySession *sess,
+                                 SxOverlayState *ov, Sdl2Api *sdl,
+                                 const char *keymap_path, int in_w, int in_h,
+                                 bool *overlay_dirty, volatile bool *stop_flag) {
     char line[256];
     ssize_t n = read(STDIN_FILENO, line, sizeof(line) - 1);
     if (n <= 0) return;
@@ -256,15 +290,82 @@ static void check_stdin_commands(KeymapState *km, ScrcpySession *sess, volatile 
                 *stop_flag = true;
             } else if (strcmp(cmd, "KEY_DOWN") == 0 && arg1[0]) {
                 sx_keymap_handle_key(km, sess, arg1, true);
+                *overlay_dirty = true;
             } else if (strcmp(cmd, "KEY_UP") == 0 && arg1[0]) {
                 sx_keymap_handle_key(km, sess, arg1, false);
+                *overlay_dirty = true;
+            } else if (strcmp(cmd, "MOUSE_BUTTON_DOWN") == 0 && arg1[0]) {
+                sx_keymap_handle_key(km, sess, arg1, true);
+                *overlay_dirty = true;
+            } else if (strcmp(cmd, "MOUSE_BUTTON_UP") == 0 && arg1[0]) {
+                sx_keymap_handle_key(km, sess, arg1, false);
+                *overlay_dirty = true;
             } else if (strcmp(cmd, "MOUSE_DELTA") == 0 && arg1[0] && arg2[0]) {
                 sx_keymap_handle_mouse_delta(km, sess, strtof(arg1, NULL), strtof(arg2, NULL));
             } else if (strcmp(cmd, "RELOAD_KEYMAP") == 0 && arg1[0]) {
                 sx_keymap_load_json(km, arg1);
+                overlay_toast(ov, "PERFIL RECARGADO");
+                *overlay_dirty = true;
+            } else if (strcmp(cmd, "TOGGLE_OVERLAY") == 0) {
+                ov->show_overlay = !ov->show_overlay;
+                *overlay_dirty = true;
+            } else if (strcmp(cmd, "TOGGLE_EDIT") == 0) {
+                if (ov->edit_mode) {
+                    ov->edit_mode = false;
+                    ov->waiting_for_key = false;
+                    ov->rebind_idx = -1;
+                    ov->edit_tool = EDIT_TOOL_AUTO;
+                    ov->drag_idx = -1;
+                    ov->resizing_dpad = false;
+                    save_keymap_and_notify(km, keymap_path, in_w, in_h, ov);
+                } else {
+                    sx_keymap_reset_runtime(km);
+                    if (sdl->SetRelativeMouseMode) sdl->SetRelativeMouseMode(0);
+                    ov->show_overlay = true;
+                    ov->edit_mode = true;
+                    ov->waiting_for_key = false;
+                    ov->rebind_idx = -1;
+                    ov->edit_tool = EDIT_TOOL_AUTO;
+                    ov->resizing_dpad = false;
+                }
+                *overlay_dirty = true;
+            } else if (strcmp(cmd, "ADD_TAP") == 0) {
+                sx_keymap_reset_runtime(km);
+                if (sdl->SetRelativeMouseMode) sdl->SetRelativeMouseMode(0);
+                ov->show_overlay = true;
+                ov->edit_mode = true;
+                ov->edit_tool = EDIT_TOOL_PLACE_TAP;
+                ov->waiting_for_key = true;
+                ov->rebind_idx = -1;
+                ov->pending_nx = 0.5f;
+                ov->pending_ny = 0.5f;
+                *overlay_dirty = true;
+            } else if (strcmp(cmd, "ADD_DPAD") == 0) {
+                sx_keymap_add_binding(km, BIND_DPAD, NULL, "Mover", 0.16f, 0.72f);
+                ov->show_overlay = true;
+                ov->edit_mode = true;
+                save_keymap_and_notify(km, keymap_path, in_w, in_h, ov);
+                *overlay_dirty = true;
+            } else if (strcmp(cmd, "ADD_AIM") == 0) {
+                sx_keymap_add_binding(km, BIND_AIM, "TAB", "Camara", 0.62f, 0.46f);
+                ov->show_overlay = true;
+                ov->edit_mode = true;
+                save_keymap_and_notify(km, keymap_path, in_w, in_h, ov);
+                *overlay_dirty = true;
             }
         }
         tok = strtok_r(NULL, "\r\n", &saveptr);
+    }
+}
+
+static const char *sdl_button_to_name(uint8_t button) {
+    switch (button) {
+        case 1: return "LMB";
+        case 2: return "MMB";
+        case 3: return "RMB";
+        case 4: return "MOUSE4";
+        case 5: return "MOUSE5";
+        default: return NULL;
     }
 }
 
@@ -279,6 +380,22 @@ static void cpu_fast_blend_rgba(const uint8_t *prev, const uint8_t *curr,
         out[i + 2] = (uint8_t)((prev[i + 2] * w_prev + curr[i + 2] * w_curr) >> 8);
         out[i + 3] = 255;
     }
+}
+
+static bool detect_scene_cut(const uint8_t *prev_rgba, const uint8_t *curr_rgba,
+                             int w, int h, float avg_diff_thresh) {
+    size_t total_px = (size_t)w * (size_t)h;
+    if (total_px == 0) return false;
+    uint32_t sum_diff = 0;
+    const int samples = 64;
+    for (int s = 0; s < samples; s++) {
+        size_t idx = ((total_px * (size_t)(s + 1)) / (size_t)(samples + 1)) * 4;
+        int dr = abs((int)curr_rgba[idx]     - (int)prev_rgba[idx]);
+        int dg = abs((int)curr_rgba[idx + 1] - (int)prev_rgba[idx + 1]);
+        int db = abs((int)curr_rgba[idx + 2] - (int)prev_rgba[idx + 2]);
+        sum_diff += (uint32_t)((dr * 77 + dg * 150 + db * 29) >> 8);
+    }
+    return ((float)sum_diff / (float)samples) > avg_diff_thresh;
 }
 
 static void sample_nonblack(const uint8_t *in_rgba, int in_w, int in_h,
@@ -297,11 +414,24 @@ static void sample_nonblack(const uint8_t *in_rgba, int in_w, int in_h,
     *out_out_nb = out_nb;
 }
 
-static bool present_rgba(Sdl2Api *sdl, void *ren, void *tex,
-                         const uint8_t *rgba, int out_w, bool log_err) {
-    int urc = sdl->UpdateTexture(tex, NULL, rgba, out_w * 4);
+static bool present_rgba(Sdl2Api *sdl, void *win, void *ren, void *tex,
+                         const uint8_t *rgba, int out_w, bool update_tex,
+                         const SxOverlayDrawApi *ov_api,
+                         const KeymapState *km, const SxOverlayState *ov,
+                         int fallback_w, int fallback_h, double t_now,
+                         bool log_err) {
+    int urc = 0;
+    if (update_tex && rgba) {
+        urc = sdl->UpdateTexture(tex, NULL, rgba, out_w * 4);
+    }
+    if (sdl->SetRenderDrawColor) {
+        sdl->SetRenderDrawColor(ren, 12, 16, 22, 255);
+    }
     sdl->RenderClear(ren);
     int crc = sdl->RenderCopy(ren, tex, NULL, NULL);
+    int cw = fallback_w, ch = fallback_h;
+    if (sdl->GetWindowSize) sdl->GetWindowSize(win, &cw, &ch);
+    sx_overlay_render(ov_api, ren, km, ov, cw, ch, t_now);
     sdl->RenderPresent(ren);
     if (log_err && (urc != 0 || crc != 0)) {
         fprintf(stderr, "[SDL2 error] Update=%d Copy=%d: %s\n",
@@ -336,6 +466,24 @@ int sx_video_pipeline_run(ScrcpySession *sess, XessContext *xess,
         }
     }
 
+    int fg_profile = cfg ? cfg->fg_profile : 1; /* default CoDM */
+    int codm_hud_mode = cfg ? cfg->codm_hud_mode : 0; /* 0 = MP, 1 = BR */
+    uint32_t fg_base_flags = 0;
+    const char *fg_profile_name = "Standard";
+    float cut_thresh = 44.0f;
+    float base_sharp = 0.28f;
+    if (fg_profile == 1) {
+        fg_base_flags = 1u | (codm_hud_mode == 1 ? 8u : 0u); /* CoDM MP/BR HUD Shield */
+        fg_profile_name = (codm_hud_mode == 1) ? "CoDM-BR" : "CoDM-MP";
+        cut_thresh = 34.0f;
+        base_sharp = 0.38f;
+    } else if (fg_profile == 2) {
+        fg_base_flags = 3u | (codm_hud_mode == 1 ? 8u : 0u); /* CoDM HUD Shield + Ultra-Sharp cutoff */
+        fg_profile_name = (codm_hud_mode == 1) ? "UltraSharp-BR" : "UltraSharp-MP";
+        cut_thresh = 28.0f;
+        base_sharp = 0.42f;
+    }
+
     /* Wake or turn off physical phone screen cleanly via control socket */
     if (cfg && cfg->turn_screen_off) {
         sx_scrcpy_set_screen_power_mode(sess, 0);
@@ -345,13 +493,14 @@ int sx_video_pipeline_run(ScrcpySession *sess, XessContext *xess,
 
     /* Initialize Vulkan Compute Shaders directly on Intel DG2 GPU */
     Dg2VulkanCompute vk_comp;
-    float sharp = (xess->preset == XESS_PRESET_OFF) ? 0.0f : 0.28f;
+    float sharp = (xess->preset == XESS_PRESET_OFF) ? 0.0f : base_sharp;
     if (sx_dg2_vk_init(&vk_comp, in_w, in_h, xess->output_width, xess->output_height, sharp)) {
-        printf("[Vulkan-DG2] Shaders SPIR-V activos en '%s' (%dx%d -> %dx%d) mem=%s FG=%dx\n",
+        printf("[Vulkan-DG2] Shaders SPIR-V activos en '%s' (%dx%d -> %dx%d) mem=%s FG=%dx perfil=%s\n",
                vk_comp.device_name, in_w, in_h, xess->output_width, xess->output_height,
-               vk_comp.out_mem_label, fg_mult);
+               vk_comp.out_mem_label, fg_mult, fg_profile_name);
     } else {
-        printf("[Vulkan-DG2] Respaldo CPU C (%s) FG=%dx\n", vk_comp.last_error, fg_mult);
+        printf("[Vulkan-DG2] Respaldo CPU C (%s) FG=%dx perfil=%s\n",
+               vk_comp.last_error, fg_mult, fg_profile_name);
     }
     fflush(stdout);
 
@@ -499,6 +648,7 @@ int sx_video_pipeline_run(ScrcpySession *sess, XessContext *xess,
     pthread_create(&reader_tid, NULL, ffmpeg_frame_reader, &reader_args);
 
     bool has_prev = false;
+    bool cur_scene_cut = false;
     bool mouse_down = false;
     uint64_t real_rendered = 0;
     uint64_t interp_rendered = 0;
@@ -512,6 +662,18 @@ int sx_video_pipeline_run(ScrcpySession *sess, XessContext *xess,
     double last_real_ms = 0.0;
     double ema_interval_ms = 16.6;
 
+    SxOverlayDrawApi ov_api = {
+        sdl.SetRenderDrawBlendMode,
+        sdl.SetRenderDrawColor,
+        sdl.RenderFillRect,
+        sdl.RenderDrawRect,
+        sdl.RenderDrawLine,
+    };
+    SxOverlayState ov;
+    sx_overlay_init(&ov);
+    const char *keymap_path = (cfg && cfg->keymap_path[0]) ? cfg->keymap_path : "profiles/codm_emulator.json";
+    bool overlay_dirty = false;
+
     double last_wait_log_ms = now_ms();
     double stats_start_ms = last_wait_log_ms;
     uint64_t stats_real_base = 0;
@@ -519,9 +681,15 @@ int sx_video_pipeline_run(ScrcpySession *sess, XessContext *xess,
     uint8_t ev[64];
 
     while (!pump_args.stop && !reader_args.stop) {
-        check_stdin_commands(km, sess, &pump_args.stop);
+        check_stdin_commands(km, sess, &ov, &sdl, keymap_path, in_w, in_h, &overlay_dirty, &pump_args.stop);
         drain_fd_logs(err_pipe[0], "ffmpeg");
-        drain_fd_logs(sess->server_log_fd, "scrcpy-server");
+        sx_scrcpy_drain_server_logs(sess);
+        sx_adb_pipe_drain_logs(&sess->adb_pipe);
+        if (sess->scrcpy_inject_denied && !ov.inject_blocked) {
+            ov.inject_blocked = true;
+            overlay_toast(&ov, "XIAOMI BLOQUEO TOQUE: ACTIVA AJUSTES DE SEGURIDAD");
+            overlay_dirty = true;
+        }
 
         while (sdl.PollEvent(ev)) {
             uint32_t ev_type = *(uint32_t *)ev;
@@ -535,37 +703,441 @@ int sx_video_pipeline_run(ScrcpySession *sess, XessContext *xess,
                 bool is_down = (ev_type == SX_SDL_KEYDOWN);
                 char kname[32];
                 normalize_sdl_key(sdl.GetKeyName(sym), kname, sizeof(kname));
+
+                /* Global overlay hotkeys (on key down) */
+                if (is_down && strcasecmp(kname, "F1") == 0) {
+                    ov.show_overlay = !ov.show_overlay;
+                    overlay_dirty = true;
+                    continue;
+                }
+                if (is_down && strcasecmp(kname, "F2") == 0) {
+                    if (ov.edit_mode) {
+                        ov.edit_mode = false;
+                        ov.waiting_for_key = false;
+                        ov.rebind_idx = -1;
+                        ov.edit_tool = EDIT_TOOL_AUTO;
+                        ov.drag_idx = -1;
+                        ov.resizing_dpad = false;
+                        save_keymap_and_notify(km, keymap_path, in_w, in_h, &ov);
+                    } else {
+                        sx_keymap_reset_runtime(km);
+                        mouse_down = false;
+                        if (sdl.SetRelativeMouseMode) sdl.SetRelativeMouseMode(0);
+                        ov.show_overlay = true;
+                        ov.edit_mode = true;
+                        ov.waiting_for_key = false;
+                        ov.rebind_idx = -1;
+                        ov.edit_tool = EDIT_TOOL_AUTO;
+                        ov.resizing_dpad = false;
+                    }
+                    overlay_dirty = true;
+                    continue;
+                }
+
+                /* Edit mode keyboard controls */
+                if (ov.edit_mode) {
+                    if (!is_down) continue;
+                    int cw = win_w, ch = win_h;
+                    sdl.GetWindowSize(win, &cw, &ch);
+                    int cur_x = cw / 2, cur_y = ch / 2;
+                    if (sdl.GetMouseState) sdl.GetMouseState(&cur_x, &cur_y);
+                    float cnx = (cw > 0) ? ((float)cur_x / (float)cw) : 0.5f;
+                    float cny = (ch > 0) ? ((float)cur_y / (float)ch) : 0.5f;
+                    if (cnx < 0.02f) cnx = 0.02f; else if (cnx > 0.98f) cnx = 0.98f;
+                    if (cny < 0.08f) cny = 0.08f; else if (cny > 0.98f) cny = 0.98f;
+
+                    if (ov.waiting_for_key) {
+                        if (strcasecmp(kname, "Escape") == 0) {
+                            ov.waiting_for_key = false;
+                            ov.rebind_idx = -1;
+                            overlay_toast(&ov, "CANCELADO");
+                        } else if (kname[0]) {
+                            if (ov.rebind_idx >= 0 && ov.rebind_idx < km->count) {
+                                KeyBinding *rb = &km->bindings[ov.rebind_idx];
+                                char old_key[24];
+                                sx_safe_strcpy(old_key, sizeof(old_key), rb->key);
+                                sx_keymap_canonical_key(rb->key, sizeof(rb->key), kname);
+                                if (!rb->label[0] || strcmp(rb->label, "?") == 0 ||
+                                    strcmp(rb->label, old_key) == 0) {
+                                    sx_safe_strcpy(rb->label, sizeof(rb->label), rb->key);
+                                }
+                                ov.selected_idx = ov.rebind_idx;
+                            } else {
+                                int idx = sx_keymap_add_binding(km, BIND_TAP, kname, kname, ov.pending_nx, ov.pending_ny);
+                                ov.selected_idx = idx;
+                            }
+                            ov.waiting_for_key = false;
+                            ov.rebind_idx = -1;
+                            ov.edit_tool = EDIT_TOOL_AUTO;
+                            save_keymap_and_notify(km, keymap_path, in_w, in_h, &ov);
+                        }
+                        overlay_dirty = true;
+                        continue;
+                    }
+
+                    if (strcasecmp(kname, "Escape") == 0 || strcasecmp(kname, "ENTER") == 0) {
+                        ov.edit_mode = false;
+                        ov.edit_tool = EDIT_TOOL_AUTO;
+                        ov.drag_idx = -1;
+                        ov.resizing_dpad = false;
+                        save_keymap_and_notify(km, keymap_path, in_w, in_h, &ov);
+                        overlay_dirty = true;
+                    } else if (strcasecmp(kname, "F3") == 0) {
+                        ov.pending_nx = cnx;
+                        ov.pending_ny = cny;
+                        ov.rebind_idx = -1;
+                        ov.waiting_for_key = true;
+                        overlay_dirty = true;
+                    } else if (strcasecmp(kname, "F4") == 0) {
+                        ov.selected_idx = sx_keymap_add_binding(km, BIND_DPAD, NULL, "Mover", cnx, cny);
+                        save_keymap_and_notify(km, keymap_path, in_w, in_h, &ov);
+                        overlay_dirty = true;
+                    } else if (strcasecmp(kname, "F5") == 0) {
+                        ov.selected_idx = sx_keymap_add_binding(km, BIND_AIM, "TAB", "Camara", cnx, cny);
+                        save_keymap_and_notify(km, keymap_path, in_w, in_h, &ov);
+                        overlay_dirty = true;
+                    } else if (strcasecmp(kname, "Delete") == 0 || strcasecmp(kname, "Backspace") == 0) {
+                        if (ov.selected_idx >= 0 && sx_keymap_remove_binding(km, ov.selected_idx)) {
+                            ov.selected_idx = -1;
+                            save_keymap_and_notify(km, keymap_path, in_w, in_h, &ov);
+                            overlay_dirty = true;
+                        }
+                    } else if (ov.selected_idx >= 0 && ov.selected_idx < km->count &&
+                               km->bindings[ov.selected_idx].type != BIND_DPAD && kname[0]) {
+                        KeyBinding *rb = &km->bindings[ov.selected_idx];
+                        char old_key[24];
+                        sx_safe_strcpy(old_key, sizeof(old_key), rb->key);
+                        sx_keymap_canonical_key(rb->key, sizeof(rb->key), kname);
+                        if (!rb->label[0] || strcmp(rb->label, "?") == 0 ||
+                            strcmp(rb->label, old_key) == 0) {
+                            sx_safe_strcpy(rb->label, sizeof(rb->label), rb->key);
+                        }
+                        save_keymap_and_notify(km, keymap_path, in_w, in_h, &ov);
+                        overlay_dirty = true;
+                    }
+                    continue;
+                }
+
+                /* Play mode keyboard dispatch */
                 bool prev_aim = km->aim_engaged;
                 sx_keymap_handle_key(km, sess, kname, is_down);
+                overlay_dirty = true;
                 if (km->aim_engaged != prev_aim && sdl.SetRelativeMouseMode) {
                     sdl.SetRelativeMouseMode(km->aim_engaged ? 1 : 0);
                 }
             } else if (ev_type == SX_SDL_MOUSEMOTION) {
+                uint32_t mstate = *(uint32_t *)(ev + 16);
                 int32_t mx = *(int32_t *)(ev + 20);
                 int32_t my = *(int32_t *)(ev + 24);
                 int32_t dx = *(int32_t *)(ev + 28);
                 int32_t dy = *(int32_t *)(ev + 32);
+                int cw = win_w, ch = win_h;
+                sdl.GetWindowSize(win, &cw, &ch);
+                float nx = (cw > 0) ? ((float)mx / (float)cw) : 0.5f;
+                float ny = (ch > 0) ? ((float)my / (float)ch) : 0.5f;
+                if (nx < 0.0f) nx = 0.0f; else if (nx > 1.0f) nx = 1.0f;
+                if (ny < 0.0f) ny = 0.0f; else if (ny > 1.0f) ny = 1.0f;
+
+                if (ov.edit_mode) {
+                    if (ov.resizing_dpad && ov.selected_idx >= 0 && ov.selected_idx < km->count &&
+                        km->bindings[ov.selected_idx].type == BIND_DPAD) {
+                        if ((mstate & 1u) == 0) {
+                            ov.resizing_dpad = false;
+                            save_keymap_and_notify(km, keymap_path, in_w, in_h, &ov);
+                        } else {
+                            KeyBinding *b = &km->bindings[ov.selected_idx];
+                            float bcx = b->nx * (float)cw;
+                            float bcy = b->ny * (float)ch;
+                            float dpx = (float)mx - bcx;
+                            float dpy = (float)my - bcy;
+                            float dist = sqrtf(dpx * dpx + dpy * dpy);
+                            float min_dim = (cw < ch) ? (float)cw : (float)ch;
+                            float nr = (min_dim > 1.0f) ? (dist / min_dim) : 0.11f;
+                            if (nr < 0.06f) nr = 0.06f;
+                            if (nr > 0.28f) nr = 0.28f;
+                            b->radius = nr;
+                        }
+                        overlay_dirty = true;
+                        continue;
+                    }
+                    if (ov.drag_idx >= 0 && ov.drag_idx < km->count) {
+                        if ((mstate & 1u) == 0) {
+                            ov.drag_idx = -1;
+                            save_keymap_and_notify(km, keymap_path, in_w, in_h, &ov);
+                        } else {
+                            float cx = nx < 0.02f ? 0.02f : (nx > 0.98f ? 0.98f : nx);
+                            float cy = ny < 0.08f ? 0.08f : (ny > 0.98f ? 0.98f : ny);
+                            km->bindings[ov.drag_idx].nx = cx;
+                            km->bindings[ov.drag_idx].ny = cy;
+                        }
+                        overlay_dirty = true;
+                    }
+                    continue;
+                }
+
                 if (km->aim_engaged) {
                     sx_keymap_handle_mouse_delta(km, sess, (float)dx, (float)dy);
                 } else if (mouse_down) {
-                    int cw = win_w, ch = win_h;
-                    sdl.GetWindowSize(win, &cw, &ch);
-                    int32_t px = (int32_t)((float)mx / (float)(cw > 0 ? cw : 1) * (float)in_w);
-                    int32_t py = (int32_t)((float)my / (float)(ch > 0 ? ch : 1) * (float)in_h);
-                    sx_scrcpy_send_touch(sess, AMOTION_EVENT_ACTION_MOVE, 1, px, py, 0xffff);
+                    if ((mstate & 1u) == 0) {
+                        /* Safety net: release stuck touch if button-up happened outside window */
+                        int32_t px = (int32_t)(nx * (float)(in_w > 1 ? in_w - 1 : 0));
+                        int32_t py = (int32_t)(ny * (float)(in_h > 1 ? in_h - 1 : 0));
+                        mouse_down = false;
+                        sx_scrcpy_send_touch(sess, AMOTION_EVENT_ACTION_UP, 1, px, py, 0);
+                    } else {
+                        int32_t px = (int32_t)(nx * (float)(in_w > 1 ? in_w - 1 : 0));
+                        int32_t py = (int32_t)(ny * (float)(in_h > 1 ? in_h - 1 : 0));
+                        sx_scrcpy_send_touch(sess, AMOTION_EVENT_ACTION_MOVE, 1, px, py, 0xffff);
+                        ov.has_ripple = true;
+                        ov.ripple_nx = nx;
+                        ov.ripple_ny = ny;
+                        ov.ripple_until_ms = now_ms() + 140.0;
+                        overlay_dirty = true;
+                    }
+                }
+            } else if (ev_type == SX_SDL_MOUSEWHEEL) {
+                if (ov.edit_mode && ov.selected_idx >= 0 && ov.selected_idx < km->count &&
+                    km->bindings[ov.selected_idx].type == BIND_AIM) {
+                    int32_t wy = *(int32_t *)(ev + 20);
+                    uint32_t dir = *(uint32_t *)(ev + 24);
+                    if (dir == 1u) wy = -wy;
+                    if (wy != 0) {
+                        KeyBinding *ab = &km->bindings[ov.selected_idx];
+                        float sens = ab->sensitivity > 0.0f ? ab->sensitivity : 1.35f;
+                        sens += (wy > 0) ? 0.1f : -0.1f;
+                        if (sens < 0.4f) sens = 0.4f;
+                        if (sens > 3.0f) sens = 3.0f;
+                        ab->sensitivity = sens;
+                        char msg[64];
+                        snprintf(msg, sizeof(msg), "SENS AIM %.1fX", sens);
+                        save_keymap_and_notify(km, keymap_path, in_w, in_h, &ov);
+                        overlay_toast(&ov, msg);
+                        overlay_dirty = true;
+                    }
                 }
             } else if (ev_type == SX_SDL_MOUSEBUTTONDOWN || ev_type == SX_SDL_MOUSEBUTTONUP) {
-                if (!km->aim_engaged) {
-                    int32_t mx = *(int32_t *)(ev + 20);
-                    int32_t my = *(int32_t *)(ev + 24);
-                    int cw = win_w, ch = win_h;
-                    sdl.GetWindowSize(win, &cw, &ch);
-                    int32_t px = (int32_t)((float)mx / (float)(cw > 0 ? cw : 1) * (float)in_w);
-                    int32_t py = (int32_t)((float)my / (float)(ch > 0 ? ch : 1) * (float)in_h);
-                    bool down = (ev_type == SX_SDL_MOUSEBUTTONDOWN);
+                uint8_t btn = ev[16];
+                bool down = (ev_type == SX_SDL_MOUSEBUTTONDOWN);
+                int32_t mx = *(int32_t *)(ev + 20);
+                int32_t my = *(int32_t *)(ev + 24);
+                int cw = win_w, ch = win_h;
+                sdl.GetWindowSize(win, &cw, &ch);
+                float nx = (cw > 0) ? ((float)mx / (float)cw) : 0.5f;
+                float ny = (ch > 0) ? ((float)my / (float)ch) : 0.5f;
+                if (nx < 0.0f) nx = 0.0f; else if (nx > 1.0f) nx = 1.0f;
+                if (ny < 0.0f) ny = 0.0f; else if (ny > 1.0f) ny = 1.0f;
+                float cnx = (nx < 0.02f) ? 0.02f : (nx > 0.98f ? 0.98f : nx);
+                float cny = (ny < 0.08f) ? 0.08f : (ny > 0.98f ? 0.98f : ny);
+                const char *mname = sdl_button_to_name(btn);
+
+                if (ov.edit_mode) {
+                    /* Floating toolbar clicks always take priority */
+                    if (btn == 1 && down) {
+                        SxToolbarBtn tb = sx_overlay_hit_toolbar(mx, my, cw, ch);
+                        if (tb != TB_NONE) {
+                            ov.waiting_for_key = false;
+                            ov.rebind_idx = -1;
+                            ov.drag_idx = -1;
+                            ov.resizing_dpad = false;
+                            if (tb == TB_ADD_TAP) {
+                                ov.edit_tool = EDIT_TOOL_PLACE_TAP;
+                                overlay_toast(&ov, "CLICK DONDE QUIERAS + PULSA TECLA");
+                            } else if (tb == TB_ADD_FIRE) {
+                                ov.edit_tool = EDIT_TOOL_PLACE_FIRE;
+                                overlay_toast(&ov, "CLICK EN DISPARO -> LMB");
+                            } else if (tb == TB_ADD_ADS) {
+                                ov.edit_tool = EDIT_TOOL_PLACE_ADS;
+                                overlay_toast(&ov, "CLICK EN APUNTAR -> RMB");
+                            } else if (tb == TB_ADD_AIM) {
+                                ov.edit_tool = EDIT_TOOL_PLACE_AIM;
+                                overlay_toast(&ov, "CLICK ZONA LIBRE -> MIRA 360");
+                            } else if (tb == TB_ADD_DPAD) {
+                                ov.edit_tool = EDIT_TOOL_PLACE_DPAD;
+                                overlay_toast(&ov, "CLICK EN JOYSTICK -> WASD");
+                            } else if (tb == TB_DELETE) {
+                                if (ov.selected_idx >= 0 && sx_keymap_remove_binding(km, ov.selected_idx)) {
+                                    ov.selected_idx = -1;
+                                    save_keymap_and_notify(km, keymap_path, in_w, in_h, &ov);
+                                    overlay_toast(&ov, "BOTON ELIMINADO");
+                                } else {
+                                    overlay_toast(&ov, "SELECCIONA UN BOTON PRIMERO");
+                                }
+                            } else if (tb == TB_SAVE) {
+                                ov.edit_mode = false;
+                                ov.edit_tool = EDIT_TOOL_AUTO;
+                                save_keymap_and_notify(km, keymap_path, in_w, in_h, &ov);
+                            }
+                            overlay_dirty = true;
+                            continue;
+                        }
+                    }
+
+                    /* While waiting for a key/mouse button, bind mouse buttons immediately */
+                    if (ov.waiting_for_key && down && mname) {
+                        const char *def_lbl = (strcmp(mname, "LMB") == 0) ? "Disparo"
+                                            : (strcmp(mname, "RMB") == 0) ? "Apuntar" : mname;
+                        if (ov.rebind_idx >= 0 && ov.rebind_idx < km->count) {
+                            KeyBinding *rb = &km->bindings[ov.rebind_idx];
+                            char old_key[24];
+                            sx_safe_strcpy(old_key, sizeof(old_key), rb->key);
+                            sx_keymap_canonical_key(rb->key, sizeof(rb->key), mname);
+                            if (!rb->label[0] || strcmp(rb->label, "?") == 0 ||
+                                strcmp(rb->label, old_key) == 0 ||
+                                strcmp(rb->key, "LMB") == 0 || strcmp(rb->key, "RMB") == 0) {
+                                sx_safe_strcpy(rb->label, sizeof(rb->label), def_lbl);
+                            }
+                            ov.selected_idx = ov.rebind_idx;
+                        } else {
+                            int idx = sx_keymap_add_binding(km, BIND_TAP, mname, def_lbl, ov.pending_nx, ov.pending_ny);
+                            ov.selected_idx = idx;
+                        }
+                        ov.waiting_for_key = false;
+                        ov.rebind_idx = -1;
+                        ov.edit_tool = EDIT_TOOL_AUTO;
+                        save_keymap_and_notify(km, keymap_path, in_w, in_h, &ov);
+                        overlay_dirty = true;
+                        continue;
+                    }
+
+                    if (btn == 1) {
+                        if (down) {
+                            if (my <= 34) continue;
+                            /* Check red X delete button on selected badge */
+                            if (sx_overlay_hit_delete_badge(km, ov.selected_idx, mx, my, cw, ch)) {
+                                if (sx_keymap_remove_binding(km, ov.selected_idx)) {
+                                    ov.selected_idx = -1;
+                                    save_keymap_and_notify(km, keymap_path, in_w, in_h, &ov);
+                                    overlay_toast(&ov, "BOTON ELIMINADO");
+                                }
+                                overlay_dirty = true;
+                                continue;
+                            }
+                            /* Check golden resize handle on selected WASD joystick */
+                            if (sx_overlay_hit_dpad_resize(km, ov.selected_idx, mx, my, cw, ch)) {
+                                ov.resizing_dpad = true;
+                                ov.drag_idx = -1;
+                                overlay_dirty = true;
+                                continue;
+                            }
+                            /* Active toolbar placement tools */
+                            if (ov.edit_tool == EDIT_TOOL_PLACE_FIRE) {
+                                ov.selected_idx = sx_keymap_add_binding(km, BIND_TAP, "LMB", "Disparo", cnx, cny);
+                                ov.edit_tool = EDIT_TOOL_AUTO;
+                                save_keymap_and_notify(km, keymap_path, in_w, in_h, &ov);
+                                overlay_toast(&ov, "LMB DISPARO ASIGNADO");
+                                overlay_dirty = true;
+                                continue;
+                            } else if (ov.edit_tool == EDIT_TOOL_PLACE_ADS) {
+                                ov.selected_idx = sx_keymap_add_binding(km, BIND_TAP, "RMB", "Apuntar", cnx, cny);
+                                ov.edit_tool = EDIT_TOOL_AUTO;
+                                save_keymap_and_notify(km, keymap_path, in_w, in_h, &ov);
+                                overlay_toast(&ov, "RMB APUNTAR ASIGNADO");
+                                overlay_dirty = true;
+                                continue;
+                            } else if (ov.edit_tool == EDIT_TOOL_PLACE_AIM) {
+                                ov.selected_idx = sx_keymap_add_binding(km, BIND_AIM, "TAB", "Camara", cnx, cny);
+                                ov.edit_tool = EDIT_TOOL_AUTO;
+                                save_keymap_and_notify(km, keymap_path, in_w, in_h, &ov);
+                                overlay_toast(&ov, "AIM 360 (TAB) LISTO");
+                                overlay_dirty = true;
+                                continue;
+                            } else if (ov.edit_tool == EDIT_TOOL_PLACE_DPAD) {
+                                ov.selected_idx = sx_keymap_add_binding(km, BIND_DPAD, NULL, "Mover", cnx, cny);
+                                ov.edit_tool = EDIT_TOOL_AUTO;
+                                save_keymap_and_notify(km, keymap_path, in_w, in_h, &ov);
+                                overlay_toast(&ov, "WASD LISTO (ARRASTRA PUNTO DORADO)");
+                                overlay_dirty = true;
+                                continue;
+                            } else if (ov.edit_tool == EDIT_TOOL_PLACE_TAP) {
+                                ov.pending_nx = cnx;
+                                ov.pending_ny = cny;
+                                ov.rebind_idx = -1;
+                                ov.waiting_for_key = true;
+                                overlay_dirty = true;
+                                continue;
+                            }
+
+                            /* AUTO mode: drag existing, double-click rebind, click empty -> drop ? & wait */
+                            int hit = sx_overlay_hit_test(km, mx, my, cw, ch);
+                            double t_click = now_ms();
+                            if (hit >= 0) {
+                                if (hit == ov.last_click_idx && (t_click - ov.last_click_ms) <= 350.0 &&
+                                    km->bindings[hit].type != BIND_DPAD) {
+                                    ov.selected_idx = hit;
+                                    ov.drag_idx = -1;
+                                    ov.rebind_idx = hit;
+                                    ov.pending_nx = km->bindings[hit].nx;
+                                    ov.pending_ny = km->bindings[hit].ny;
+                                    ov.waiting_for_key = true;
+                                    ov.last_click_idx = -1;
+                                } else {
+                                    ov.selected_idx = hit;
+                                    ov.drag_idx = hit;
+                                    ov.last_click_idx = hit;
+                                    ov.last_click_ms = t_click;
+                                }
+                            } else {
+                                ov.selected_idx = -1;
+                                ov.drag_idx = -1;
+                                ov.last_click_idx = -1;
+                                ov.rebind_idx = -1;
+                                ov.pending_nx = cnx;
+                                ov.pending_ny = cny;
+                                ov.waiting_for_key = true;
+                            }
+                        } else {
+                            if (ov.resizing_dpad) {
+                                ov.resizing_dpad = false;
+                                save_keymap_and_notify(km, keymap_path, in_w, in_h, &ov);
+                            }
+                            if (ov.drag_idx >= 0) {
+                                ov.drag_idx = -1;
+                                save_keymap_and_notify(km, keymap_path, in_w, in_h, &ov);
+                            }
+                        }
+                        overlay_dirty = true;
+                    } else if (btn == 3 && down && my > 34) {
+                        if (ov.edit_tool == EDIT_TOOL_PLACE_ADS) {
+                            ov.selected_idx = sx_keymap_add_binding(km, BIND_TAP, "RMB", "Apuntar", cnx, cny);
+                            ov.edit_tool = EDIT_TOOL_AUTO;
+                            save_keymap_and_notify(km, keymap_path, in_w, in_h, &ov);
+                            overlay_toast(&ov, "RMB APUNTAR ASIGNADO");
+                        } else {
+                            ov.pending_nx = cnx;
+                            ov.pending_ny = cny;
+                            ov.rebind_idx = -1;
+                            ov.waiting_for_key = true;
+                        }
+                        overlay_dirty = true;
+                    }
+                    continue;
+                }
+
+                if (km->aim_engaged) {
+                    if (mname) {
+                        bool prev_aim = km->aim_engaged;
+                        sx_keymap_handle_key(km, sess, mname, down);
+                        overlay_dirty = true;
+                        if (km->aim_engaged != prev_aim && sdl.SetRelativeMouseMode) {
+                            sdl.SetRelativeMouseMode(km->aim_engaged ? 1 : 0);
+                        }
+                    }
+                } else if (btn == 1) {
+                    int32_t px = (int32_t)(nx * (float)(in_w > 1 ? in_w - 1 : 0));
+                    int32_t py = (int32_t)(ny * (float)(in_h > 1 ? in_h - 1 : 0));
                     mouse_down = down;
                     sx_scrcpy_send_touch(sess, down ? AMOTION_EVENT_ACTION_DOWN : AMOTION_EVENT_ACTION_UP,
                                          1, px, py, down ? 0xffff : 0);
+                    if (down) {
+                        ov.has_ripple = true;
+                        ov.ripple_nx = nx;
+                        ov.ripple_ny = ny;
+                        ov.ripple_until_ms = now_ms() + 220.0;
+                        overlay_dirty = true;
+                    }
+                } else if (mname) {
+                    sx_keymap_handle_key(km, sess, mname, down);
+                    overlay_dirty = true;
                 }
             }
         }
@@ -589,7 +1161,10 @@ int sx_video_pipeline_run(ScrcpySession *sess, XessContext *xess,
         }
         pthread_mutex_unlock(&reader_args.lock);
 
+        /* Frame-level scene-cut flag computed once when a new real frame arrives */
         if (got_new) {
+            cur_scene_cut = has_prev && detect_scene_cut(prev_frame, curr_frame, in_w, in_h, cut_thresh);
+
             /* Update smoothed frame arrival interval for FG pacing (clamped 16..80ms) */
             if (last_real_ms > 0.0) {
                 double dt = t_now - last_real_ms;
@@ -634,12 +1209,13 @@ int sx_video_pipeline_run(ScrcpySession *sess, XessContext *xess,
             float alpha = sub_alphas[sub_idx];
             bool is_real = (alpha >= 0.999f);
             bool used_vk = false;
+            uint32_t cur_fg_flags = fg_base_flags | (cur_scene_cut ? 4u : 0u);
 
             if (vk_comp.initialized) {
                 if (is_real) {
                     used_vk = sx_dg2_vk_upscale_current(&vk_comp, up_frame);
                 } else {
-                    used_vk = sx_dg2_vk_interp_and_upscale(&vk_comp, alpha, up_frame);
+                    used_vk = sx_dg2_vk_interp_and_upscale(&vk_comp, alpha, cur_fg_flags, up_frame);
                 }
                 if (!used_vk) {
                     fprintf(stderr, "[Vulkan-DG2] Fallo dispatch (alpha=%.2f); cambiando a respaldo CPU C.\n", alpha);
@@ -649,8 +1225,10 @@ int sx_video_pipeline_run(ScrcpySession *sess, XessContext *xess,
             }
 
             if (!used_vk) {
-                if (is_real) {
+                if (is_real || (cur_scene_cut && alpha >= 0.5f)) {
                     sx_xess_upscale_rgba(xess, curr_frame, up_frame);
+                } else if (cur_scene_cut) {
+                    sx_xess_upscale_rgba(xess, prev_frame, up_frame);
                 } else {
                     cpu_fast_blend_rgba(prev_frame, curr_frame, alpha, in_bytes, mid_frame);
                     sx_xess_upscale_rgba(xess, mid_frame, up_frame);
@@ -675,7 +1253,9 @@ int sx_video_pipeline_run(ScrcpySession *sess, XessContext *xess,
                 }
             }
 
-            present_rgba(&sdl, ren, tex, up_frame, xess->output_width, real_rendered < 2);
+            present_rgba(&sdl, win, ren, tex, up_frame, xess->output_width, true,
+                         &ov_api, km, &ov, win_w, win_h, t_now, real_rendered < 2);
+            overlay_dirty = false;
 
             if (is_real) {
                 real_rendered++;
@@ -694,6 +1274,11 @@ int sx_video_pipeline_run(ScrcpySession *sess, XessContext *xess,
             sub_idx++;
             next_sub_ms = now_ms() + sub_step_ms;
         } else {
+            if (real_rendered > 0 && (overlay_dirty || (ov.has_ripple && t_now < ov.ripple_until_ms))) {
+                present_rgba(&sdl, win, ren, tex, NULL, xess->output_width, false,
+                             &ov_api, km, &ov, win_w, win_h, t_now, false);
+                overlay_dirty = false;
+            }
             if (real_rendered == 0 && (t_now - last_wait_log_ms) >= 2000.0) {
                 printf("[Pipeline] Esperando primer cuadro (paquetes=%llu)... Toca o desbloquea la pantalla del celular si esta apagada.\n",
                        (unsigned long long)pump_args.packet_count);
