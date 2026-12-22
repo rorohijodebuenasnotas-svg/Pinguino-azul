@@ -522,6 +522,7 @@ int sx_keymap_handle_key(KeymapState *km, ScrcpySession *sess,
 int sx_keymap_handle_mouse_delta(KeymapState *km, ScrcpySession *sess,
                                  float dx, float dy) {
     if (!km || !km->aim_engaged) return 0;
+    if (dx == 0.0f && dy == 0.0f) return 0;
     const KeyBinding *aim = NULL;
     for (int i = 0; i < km->count; i++) {
         if (km->bindings[i].type == BIND_AIM) {
@@ -530,6 +531,10 @@ int sx_keymap_handle_mouse_delta(KeymapState *km, ScrcpySession *sess,
         }
     }
     if (!aim) return 0;
+
+    /* Clamp single-step spikes so SDL warp / frame stalls never fling or drift the camera */
+    if (dx > 48.0f) dx = 48.0f; else if (dx < -48.0f) dx = -48.0f;
+    if (dy > 48.0f) dy = 48.0f; else if (dy < -48.0f) dy = -48.0f;
 
     bool can_send = sx_scrcpy_has_control(sess);
     int sent = 0;
@@ -545,23 +550,27 @@ int sx_keymap_handle_mouse_delta(KeymapState *km, ScrcpySession *sess,
         sent++;
     }
 
-    float scale = 0.0012f * (aim->sensitivity > 0.0f ? aim->sensitivity : 1.0f);
-    km->aim_cur_nx += dx * scale;
-    km->aim_cur_ny += dy * scale;
+    uint16_t w = (sess && sess->screen_w > 0) ? sess->screen_w : 1080;
+    uint16_t h = (sess && sess->screen_h > 0) ? sess->screen_h : 2400;
+    float sens = (aim->sensitivity > 0.0f) ? aim->sensitivity : 1.0f;
+    float scale_x = 0.00095f * sens;
+    float scale_y = scale_x * ((float)w / (float)h);
+    km->aim_cur_nx += dx * scale_x;
+    km->aim_cur_ny += dy * scale_y;
 
-    /* Recenter virtual finger if approaching screen edge for infinite 360 camera look */
-    if (km->aim_cur_nx < 0.12f || km->aim_cur_nx > 0.88f ||
-        km->aim_cur_ny < 0.12f || km->aim_cur_ny > 0.88f) {
-        int32_t old_x, old_y, ctr_x, ctr_y;
+    /* Clean edge recenter: lift finger (UP) and reset to anchor so next move starts fresh
+     * with ZERO zero-gap UP+DOWN momentum drift in CoDM/Android! */
+    if (km->aim_cur_nx < 0.10f || km->aim_cur_nx > 0.90f ||
+        km->aim_cur_ny < 0.10f || km->aim_cur_ny > 0.90f) {
+        int32_t old_x, old_y;
         to_px(sess, km->aim_cur_nx, km->aim_cur_ny, &old_x, &old_y);
-        km->aim_cur_nx = aim->nx;
-        km->aim_cur_ny = aim->ny;
-        to_px(sess, km->aim_cur_nx, km->aim_cur_ny, &ctr_x, &ctr_y);
         if (can_send) {
             sx_scrcpy_send_touch(sess, AMOTION_EVENT_ACTION_UP, aim->pointer_id, old_x, old_y, 0);
-            sx_scrcpy_send_touch(sess, AMOTION_EVENT_ACTION_DOWN, aim->pointer_id, ctr_x, ctr_y, 0xffff);
         }
-        sent += 2;
+        km->aim_cur_nx = aim->nx;
+        km->aim_cur_ny = aim->ny;
+        km->aim_touch_down = false;
+        sent++;
     } else {
         int32_t px, py;
         to_px(sess, km->aim_cur_nx, km->aim_cur_ny, &px, &py);

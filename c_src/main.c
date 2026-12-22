@@ -19,6 +19,7 @@
 #include <string.h>
 #include <sys/select.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t g_running = 1;
@@ -119,6 +120,8 @@ static void print_boost_json(const AdbBoostResult *r, const char *action) {
            "  \"ram_before_mb\": %ld,\n"
            "  \"ram_after_mb\": %ld,\n"
            "  \"apps_stopped\": %d,\n"
+           "  \"telemetry_stopped\": %d,\n"
+           "  \"telemetry_settings_set\": %s,\n"
            "  \"anims_disabled\": %s,\n"
            "  \"perf_mode_set\": %s,\n"
            "  \"refresh_hint_set\": %s,\n"
@@ -129,10 +132,26 @@ static void print_boost_json(const AdbBoostResult *r, const char *action) {
            r->ram_before_mb,
            r->ram_after_mb,
            r->apps_stopped,
+           r->telemetry_stopped,
+           r->telemetry_settings_set ? "true" : "false",
            r->anims_disabled ? "true" : "false",
            r->perf_mode_set ? "true" : "false",
            r->refresh_hint_set ? "true" : "false",
            esc_notes);
+}
+
+static void print_watch_json(const AdbDiabloWatchStats *s, bool ok) {
+    char esc_last[320];
+    char esc_fg[320];
+    sx_json_escape(s->last_killed, esc_last, sizeof(esc_last));
+    sx_json_escape(s->foreground_pkg, esc_fg, sizeof(esc_fg));
+    printf("{\"action\":\"watch\",\"cycle\":%d,\"ok\":%s,\"ram_mb\":%ld,"
+           "\"apps_killed\":%d,\"telemetry_killed\":%d,\"settings_enforced\":%d,"
+           "\"fg\":\"%s\",\"last_killed\":\"%s\"}\n",
+           s->cycles, ok ? "true" : "false", s->ram_avail_mb,
+           s->apps_killed, s->telemetry_killed, s->settings_enforced,
+           esc_fg, esc_last);
+    fflush(stdout);
 }
 
 static XessPreset parse_preset(const char *s) {
@@ -240,10 +259,16 @@ static int run_self_tests(void) {
     free(upscaled);
 
     printf("[TEST] 6. SPIR-V compute shader module validation...\n");
-    assert(dg2_upscale_cas_spv[0] == 0x07230203u);
-    assert(dg2_upscale_cas_spv[1] == 0x00010000u);
-    assert(dg2_frame_interp_spv[0] == 0x07230203u);
-    assert(dg2_frame_interp_spv[1] == 0x00010000u);
+    assert(dg2_upscale_cas_spv[0] == 0x07230203u && dg2_upscale_cas_spv[1] == 0x00010000u);
+    assert(dg2_frame_interp_spv[0] == 0x07230203u && dg2_frame_interp_spv[1] == 0x00010000u);
+    assert(dg2_block_me_spv[0] == 0x07230203u && dg2_block_me_spv[1] == 0x00010000u);
+    assert(dg2_upscale_nv12_cas_spv[0] == 0x07230203u && dg2_upscale_nv12_cas_spv[1] == 0x00010000u);
+    assert(dg2_fg_upscale_nv12_spv[0] == 0x07230203u && dg2_fg_upscale_nv12_spv[1] == 0x00010000u);
+    assert(dg2_block_me_spv_size > 20u && (dg2_block_me_spv_size % 4u) == 0u);
+    assert(dg2_upscale_nv12_cas_spv_size > 20u && (dg2_upscale_nv12_cas_spv_size % 4u) == 0u);
+    assert(dg2_fg_upscale_nv12_spv_size > 20u && (dg2_fg_upscale_nv12_spv_size % 4u) == 0u);
+    /* Fused NV12 FG shader (with 4-block bilinear MV + bilinear UV + RCAS) must stay leaner than legacy RGBA shader */
+    assert(dg2_fg_upscale_nv12_spv_size < dg2_frame_interp_spv_size);
 
     printf("[TEST] 7. Mouse button mapping + Modo Diablo package safety...\n");
     char canon[24];
@@ -285,6 +310,12 @@ static int run_self_tests(void) {
     assert(sx_adb_should_skip_package("com.whatsapp") == false);
     assert(sx_adb_is_safe_pkg_name("com.instagram.android") == true);
     assert(sx_adb_is_safe_pkg_name("com.bad;rm -rf /") == false);
+    assert(sx_adb_is_telemetry_package("com.miui.analytics") == true);
+    assert(sx_adb_is_telemetry_package("com.miui.daemon") == true);
+    assert(sx_adb_is_telemetry_package("com.miui.msa.global") == true);
+    assert(sx_adb_is_telemetry_package("com.activision.callofduty.shooter") == false);
+    assert(sx_adb_is_telemetry_package("com.miui.home") == false);
+    assert(sx_adb_is_telemetry_package("com.google.android.gms") == false);
 
     printf("[TEST] 8. Live overlay hit-test + toolbar + delete/resize + LMB/RMB upsert...\n");
     KeymapState okm;
@@ -392,7 +423,7 @@ static int run_self_tests(void) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "Uso: %s [--probe-paths | --list-devices | --run | --diablo-boost | --diablo-restore | --test-touch | --test-self]\n", argv[0]);
+        fprintf(stderr, "Uso: %s [--probe-paths | --list-devices | --run | --diablo-boost | --diablo-watch | --diablo-restore | --test-touch | --test-self]\n", argv[0]);
         return 1;
     }
 
@@ -412,6 +443,7 @@ int main(int argc, char **argv) {
     cfg.fg_profile = 1;    /* default CoDM anti-distortion + HUD shield */
     cfg.codm_hud_mode = 0; /* default MP (Multijugador) */
     cfg.control_mode = 0;  /* default auto (scrcpy + ADB fallback) */
+    int watch_interval_sec = 4;
 
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--scrcpy-dir") == 0 && i + 1 < argc) {
@@ -465,6 +497,11 @@ int main(int argc, char **argv) {
             cfg.bit_rate_mbps = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--codec") == 0 && i + 1 < argc) {
             sx_safe_strcpy(cfg.video_codec, sizeof(cfg.video_codec), argv[++i]);
+        } else if (strcmp(argv[i], "--watch-interval") == 0 && i + 1 < argc) {
+            int iv = atoi(argv[++i]);
+            if (iv < 2) iv = 2;
+            if (iv > 30) iv = 30;
+            watch_interval_sec = iv;
         }
     }
 
@@ -483,6 +520,62 @@ int main(int argc, char **argv) {
         bool ok = sx_adb_diablo_restore(probe.adb_bin_path, cfg.device_serial, &res);
         print_boost_json(&res, "restore");
         return ok ? 0 : 1;
+    }
+
+    if (strcmp(mode, "--diablo-watch") == 0) {
+        signal(SIGINT, on_sigint);
+        signal(SIGTERM, on_sigint);
+        g_running = 1;
+
+        AdbBoostResult init_res;
+        bool init_ok = sx_adb_diablo_boost(probe.adb_bin_path, cfg.device_serial, &init_res);
+        char esc_notes[1024];
+        sx_json_escape(init_res.notes, esc_notes, sizeof(esc_notes));
+        printf("{\"action\":\"boost_init\",\"ok\":%s,\"ram_before_mb\":%ld,\"ram_after_mb\":%ld,"
+               "\"apps_stopped\":%d,\"telemetry_stopped\":%d,\"notes\":\"%s\"}\n",
+               init_ok ? "true" : "false", init_res.ram_before_mb, init_res.ram_after_mb,
+               init_res.apps_stopped, init_res.telemetry_stopped, esc_notes);
+        fflush(stdout);
+
+        char *third_pkgs = (char *)malloc(32768);
+        char *all_pkgs = (char *)malloc(131072);
+        if (!third_pkgs || !all_pkgs) {
+            free(third_pkgs);
+            free(all_pkgs);
+            return 1;
+        }
+        sx_adb_diablo_fetch_packages(probe.adb_bin_path, cfg.device_serial,
+                                     third_pkgs, 32768, all_pkgs, 131072);
+
+        AdbDiabloWatchStats stats;
+        memset(&stats, 0, sizeof(stats));
+        stats.ram_avail_mb = init_res.ram_after_mb;
+
+        while (g_running) {
+            /* Sleep in small slices so SIGTERM/SIGINT stops cleanly without delay */
+            for (int t = 0; t < watch_interval_sec * 10 && g_running; t++) {
+                struct timespec ts = {0, 100 * 1000 * 1000};
+                nanosleep(&ts, NULL);
+            }
+            if (!g_running) break;
+
+            /* Refresh installed package cache every 30 cycles */
+            if (stats.cycles > 0 && (stats.cycles % 30) == 0) {
+                sx_adb_diablo_fetch_packages(probe.adb_bin_path, cfg.device_serial,
+                                             third_pkgs, 32768, all_pkgs, 131072);
+            }
+            bool cok = sx_adb_diablo_watchdog_cycle(probe.adb_bin_path, cfg.device_serial,
+                                                    third_pkgs, all_pkgs, &stats);
+            print_watch_json(&stats, cok);
+        }
+
+        free(third_pkgs);
+        free(all_pkgs);
+        printf("{\"action\":\"watch_stop\",\"cycles\":%d,\"apps_killed\":%d,"
+               "\"telemetry_killed\":%d,\"settings_enforced\":%d}\n",
+               stats.cycles, stats.apps_killed, stats.telemetry_killed, stats.settings_enforced);
+        fflush(stdout);
+        return 0;
     }
 
     if (strcmp(mode, "--test-touch") == 0) {
@@ -549,9 +642,21 @@ int main(int argc, char **argv) {
                            xctx.output_width, xctx.output_height);
                     fflush(stdout);
 
-                    sx_video_pipeline_run(&sess, &xctx, &km, &cfg);
+                    int prc = sx_video_pipeline_run(&sess, &xctx, &km, &cfg);
                     sx_scrcpy_stop_session(&sess);
                     sx_xess_shutdown(&xctx);
+
+                    if (prc == SX_PIPELINE_RETRY_NO_OPTS) {
+                        fprintf(stderr, "[scrcpy] Reintentando sesion completa sin video_codec_options...\n");
+                        fflush(stderr);
+                        if (sx_scrcpy_start_native_session_ex(&sess, &probe, &cfg, false)) {
+                            sx_xess_init(&xctx, &probe, sess.screen_w, sess.screen_h,
+                                         cfg.xess_preset, cfg.enable_frame_gen);
+                            sx_video_pipeline_run(&sess, &xctx, &km, &cfg);
+                            sx_scrcpy_stop_session(&sess);
+                            sx_xess_shutdown(&xctx);
+                        }
+                    }
                     printf("[SESSION] Detenida.\n");
                     return 0;
                 } else {

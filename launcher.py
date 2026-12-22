@@ -73,6 +73,7 @@ class ScrcpyXessLauncher:
         self.probe_result = {}
         self.devices = []
         self.session_proc = None
+        self.diablo_watch_proc = None
         self.log_queue = queue.Queue()
 
         self.keymap_path = DEFAULT_KEYMAP_PATH
@@ -339,9 +340,10 @@ class ScrcpyXessLauncher:
         tk.Label(row_v2, text="Mbps:", bg=PANEL, fg=MUTED, font=("Sans", 9)).pack(side="left")
         ttk.Combobox(row_v2, textvariable=self.bitrate, values=[4, 8, 16, 24, 32, 48], width=6, state="readonly").pack(side="left", padx=(4, 12))
         tk.Label(row_v2, text="Codec:", bg=PANEL, fg=MUTED, font=("Sans", 9)).pack(side="left")
-        ttk.Combobox(row_v2, textvariable=self.codec, values=["h264", "h265"], width=5, state="readonly").pack(side="right")
+        ttk.Combobox(row_v2, textvariable=self.codec, values=["h264", "h265", "av1"], width=5, state="readonly").pack(side="right")
 
-        ttk.Checkbutton(vid, text="Sin audio (--no-audio)", variable=self.no_audio).pack(anchor="w", pady=(4, 0))
+        tk.Label(vid, text="Arc A770 OC + 8400F: h265 + Size 1280/1600 + Quality (1.5x) + 60 FPS + FG 4x + 16-24 Mbps.", bg=PANEL, fg=MUTED, font=("Sans", 8)).pack(anchor="w", pady=(1, 0))
+        ttk.Checkbutton(vid, text="Sin audio (--no-audio)", variable=self.no_audio).pack(anchor="w", pady=(3, 0))
         ttk.Checkbutton(vid, text="Apagar pantalla fisica del celular", variable=self.turn_screen_off).pack(anchor="w", pady=0)
         ttk.Checkbutton(vid, text="Mantener pantalla despierta", variable=self.stay_awake).pack(anchor="w", pady=0)
 
@@ -352,9 +354,9 @@ class ScrcpyXessLauncher:
         diablo_box.pack(fill="x", padx=12, pady=(0, 4))
         self.btn_diablo = ttk.Button(
             diablo_box,
-            text="MODO DIABLO (ADB)",
+            text="ACTIVAR DIABLO (LIVE)",
             style="Danger.TButton",
-            command=lambda: self._run_diablo_action("boost"),
+            command=self._toggle_diablo_watch,
         )
         self.btn_diablo.pack(side="left", fill="x", expand=True, padx=(0, 4))
         self.btn_restore = ttk.Button(
@@ -371,7 +373,7 @@ class ScrcpyXessLauncher:
         self.btn_test_touch.pack(side="left")
         self.lbl_diablo = tk.Label(
             parent,
-            text="Cierra apps en 2do plano (protege CoDM) y quita animaciones.",
+            text="Vigilancia en vivo: cierra apps, telemetria MIUI/Android y escaneos (protege CoDM y app activa).",
             bg=PANEL, fg=MUTED, font=("Sans", 8), justify="left", wraplength=330
         )
         self.lbl_diablo.pack(anchor="w", padx=12, pady=(0, 4))
@@ -741,6 +743,110 @@ class ScrcpyXessLauncher:
         self.last_mouse_x = event.x
         self.last_mouse_y = event.y
 
+    def _toggle_diablo_watch(self):
+        if self.diablo_watch_proc is not None and self.diablo_watch_proc.poll() is None:
+            self._stop_diablo_watch()
+            return
+        dev = self._get_selected_device()
+        if not dev or not dev.get("ready"):
+            messagebox.showwarning("Dispositivo no listo", "Conecta un celular con depuracion USB autorizada.")
+            return
+        if not os.path.isfile(CORE_BIN):
+            self._log("[Modo Diablo] Nucleo C no compilado.")
+            return
+
+        cmd = [
+            CORE_BIN, "--diablo-watch",
+            "--scrcpy-dir", self.scrcpy_dir.get().strip(),
+            "--serial", dev["serial"],
+            "--watch-interval", "4",
+        ]
+        self._log(f"[MODO DIABLO LIVE] Iniciando vigilancia en tiempo real en {dev['serial']}...")
+        self.btn_diablo.configure(text="DETENER DIABLO (VIGILANDO)")
+        self.lbl_diablo.configure(text="Ejecutando limpieza inicial y activando vigilante ADB...", fg=WARN)
+        try:
+            self.diablo_watch_proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            threading.Thread(target=self._read_diablo_watch_output, args=(self.diablo_watch_proc,), daemon=True).start()
+        except Exception as exc:
+            self.diablo_watch_proc = None
+            self.btn_diablo.configure(text="ACTIVAR DIABLO (LIVE)")
+            self.lbl_diablo.configure(text=f"Error iniciando vigilante: {exc}", fg=DANGER)
+
+    def _stop_diablo_watch(self, quiet: bool = False):
+        proc = self.diablo_watch_proc
+        self.diablo_watch_proc = None
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        if not quiet:
+            self.btn_diablo.configure(text="ACTIVAR DIABLO (LIVE)")
+            self.lbl_diablo.configure(text="Vigilante Modo Diablo detenido.", fg=MUTED)
+            self._log("[MODO DIABLO LIVE] Vigilante detenido.")
+
+    def _read_diablo_watch_output(self, proc):
+        if proc.stdout is None:
+            return
+        for raw in proc.stdout:
+            line = raw.strip()
+            if not line:
+                continue
+            if line.startswith("{"):
+                try:
+                    data = json.loads(line)
+                    action = data.get("action", "")
+                    if action == "boost_init":
+                        rb = data.get("ram_before_mb", -1)
+                        ra = data.get("ram_after_mb", -1)
+                        apps = data.get("apps_stopped", 0)
+                        tel = data.get("telemetry_stopped", 0)
+                        msg = (
+                            f"LIVE: {apps} apps, {tel} telemetria ({ra - rb:+d} MB RAM)"
+                            if (rb >= 0 and ra >= 0)
+                            else f"LIVE: {apps} apps, {tel} telemetria"
+                        )
+                        self.log_queue.put(f"[DIABLO LIVE] {msg}")
+                        self.root.after(0, lambda m=msg: self.lbl_diablo.configure(text=m, fg=SUCCESS))
+                    elif action == "watch":
+                        cyc = data.get("cycle", 0)
+                        ram = data.get("ram_mb", -1)
+                        ak = data.get("apps_killed", 0)
+                        tkill = data.get("telemetry_killed", 0)
+                        enf = data.get("settings_enforced", 0)
+                        last = data.get("last_killed", "")
+                        fg = data.get("fg", "")
+                        tail = f" | ult: {last}" if last else ""
+                        ram_s = f"{ram} MB" if ram >= 0 else "?"
+                        txt = f"VIGILANDO #{cyc} | RAM {ram_s} | Apps {ak} | Tel {tkill} | Ajustes {enf}{tail}"
+                        if last or enf > 0 or cyc == 1 or (cyc % 10) == 0:
+                            self.log_queue.put(f"[DIABLO LIVE] {txt} (fg={fg or '-'})")
+                        self.root.after(0, lambda t=txt: self.lbl_diablo.configure(text=t, fg=SUCCESS))
+                    elif action == "watch_stop":
+                        self.log_queue.put(
+                            f"[DIABLO LIVE] Resumen: ciclos={data.get('cycles', 0)} "
+                            f"apps={data.get('apps_killed', 0)} tel={data.get('telemetry_killed', 0)}"
+                        )
+                    continue
+                except Exception:
+                    pass
+            self.log_queue.put(f"[DIABLO LIVE] {line}")
+
+        if self.diablo_watch_proc is proc:
+            self.diablo_watch_proc = None
+            self.root.after(0, lambda: self.btn_diablo.configure(text="ACTIVAR DIABLO (LIVE)"))
+
     def _run_diablo_action(self, action: str):
         dev = self._get_selected_device()
         if not dev or not dev.get("ready"):
@@ -749,6 +855,9 @@ class ScrcpyXessLauncher:
         if not os.path.isfile(CORE_BIN):
             self._log("[Modo Diablo] Nucleo C no compilado.")
             return
+
+        if action == "restore":
+            self._stop_diablo_watch(quiet=True)
 
         flag = "--diablo-boost" if action == "boost" else "--diablo-restore"
         label = "MODO DIABLO" if action == "boost" else "Restaurar Celular"
@@ -770,21 +879,22 @@ class ScrcpyXessLauncher:
                 rb = data.get("ram_before_mb", -1)
                 ra = data.get("ram_after_mb", -1)
                 apps = data.get("apps_stopped", 0)
+                telemetry = data.get("telemetry_stopped", 0)
                 notes = data.get("notes", res.stderr.strip() or "Sin respuesta")
                 if rb >= 0 and ra >= 0:
                     delta = ra - rb
-                    summary = f"{notes} | RAM: {rb}->{ra} MB ({delta:+d} MB) | Apps cerradas: {apps}"
+                    summary = f"{notes} | RAM: {rb}->{ra} MB ({delta:+d} MB) | Apps: {apps} | Telemetria: {telemetry}"
                 else:
-                    summary = f"{notes} | Apps cerradas: {apps}"
+                    summary = f"{notes} | Apps: {apps} | Telemetria: {telemetry}"
                 self._log(f"[{label}] {summary}")
                 def finish_ui():
                     self.btn_diablo.configure(state="normal")
                     self.btn_restore.configure(state="normal")
                     color = SUCCESS if ok else DANGER
                     short = (
-                        f"OK: {apps} apps cerradas ({ra - rb:+d} MB)" if (ok and action == "boost" and rb >= 0 and ra >= 0)
-                        else (f"OK: {apps} apps cerradas" if (ok and action == "boost")
-                              else ("Celular restaurado a valores normales." if ok else "Error ejecutando ADB."))
+                        f"OK: {apps} apps, {telemetry} telemetria ({ra - rb:+d} MB)" if (ok and action == "boost" and rb >= 0 and ra >= 0)
+                        else (f"OK: {apps} apps, {telemetry} telemetria" if (ok and action == "boost")
+                              else ("Celular y telemetria restaurados." if ok else "Error ejecutando ADB."))
                     )
                     self.lbl_diablo.configure(text=short, fg=color)
                 self.root.after(0, finish_ui)
@@ -1080,7 +1190,7 @@ class ScrcpyXessLauncher:
 def main():
     root = tk.Tk()
     app = ScrcpyXessLauncher(root)
-    root.protocol("WM_DELETE_WINDOW", lambda: (app._stop_session(), root.destroy()))
+    root.protocol("WM_DELETE_WINDOW", lambda: (app._stop_diablo_watch(quiet=True), app._stop_session(), root.destroy()))
     root.mainloop()
 
 

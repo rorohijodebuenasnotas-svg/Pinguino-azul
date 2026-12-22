@@ -30,6 +30,7 @@ typedef struct {
     uint32_t scid;
     int local_port;
     bool active;
+    bool used_codec_opts;
     bool scrcpy_inject_denied;
     bool adb_inject_warned;
     uint32_t touch_sent_count;
@@ -72,6 +73,9 @@ int sx_scrcpy_read_video_packet(ScrcpySession *sess, uint8_t *buf, size_t buf_ca
 
 bool sx_scrcpy_start_native_session(ScrcpySession *sess, const PathProbeResult *probe,
                                     const LauncherConfig *cfg);
+
+bool sx_scrcpy_start_native_session_ex(ScrcpySession *sess, const PathProbeResult *probe,
+                                       const LauncherConfig *cfg, bool allow_codec_opts);
 
 bool sx_scrcpy_launch_binary(ScrcpySession *sess, const PathProbeResult *probe,
                              const LauncherConfig *cfg);

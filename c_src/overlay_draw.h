@@ -58,6 +58,13 @@ typedef struct {
     double toast_until_ms;
     /* Warning indicator when Xiaomi blocks INJECT_EVENTS */
     bool inject_blocked;
+    /* Live in-window FPS HUD (updated at ~4Hz using true SDL_RenderPresent counts) */
+    bool show_fps;
+    float fps_real;
+    float fps_shown;
+    int fps_fg_eff;
+    bool fps_turbo;
+    float fps_frame_ms;
 } SxOverlayState;
 
 void sx_overlay_init(SxOverlayState *st);

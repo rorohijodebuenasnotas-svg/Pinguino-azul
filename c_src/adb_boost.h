@@ -30,11 +30,23 @@ typedef struct {
     long ram_before_mb;
     long ram_after_mb;
     int apps_stopped;
+    int telemetry_stopped;
+    bool telemetry_settings_set;
     bool anims_disabled;
     bool perf_mode_set;
     bool refresh_hint_set;
     char notes[512];
 } AdbBoostResult;
+
+typedef struct {
+    int cycles;
+    int apps_killed;
+    int telemetry_killed;
+    int settings_enforced;
+    long ram_avail_mb;
+    char foreground_pkg[160];
+    char last_killed[160];
+} AdbDiabloWatchStats;
 
 void sx_adb_pipe_init(AdbInputPipe *p);
 bool sx_adb_pipe_start(AdbInputPipe *p, const char *adb_bin, const char *serial);
@@ -50,9 +62,18 @@ bool sx_adb_pipe_dispatch_touch(AdbInputPipe *p, uint8_t action,
 
 /* Returns true if package name should be preserved during Modo Diablo force-stop */
 bool sx_adb_should_skip_package(const char *pkg);
+bool sx_adb_is_telemetry_package(const char *pkg);
 bool sx_adb_is_safe_pkg_name(const char *pkg);
 
 bool sx_adb_diablo_boost(const char *adb_bin, const char *serial, AdbBoostResult *out);
 bool sx_adb_diablo_restore(const char *adb_bin, const char *serial, AdbBoostResult *out);
+
+bool sx_adb_diablo_fetch_packages(const char *adb_bin, const char *serial,
+                                  char *third_party_buf, size_t third_cap,
+                                  char *all_buf, size_t all_cap);
+bool sx_adb_diablo_watchdog_cycle(const char *adb_bin, const char *serial,
+                                  const char *third_party_pkgs,
+                                  const char *all_pkgs,
+                                  AdbDiabloWatchStats *stats);
 
 #endif

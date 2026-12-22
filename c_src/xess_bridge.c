@@ -309,10 +309,10 @@ void sx_xess_interpolate_frame(const uint8_t *prev_rgba, const uint8_t *curr_rgb
                 dy = mv.dy;
             }
 
-            int px = x + (int)lroundf((float)dx * (1.0f - alpha));
-            int py = y + (int)lroundf((float)dy * (1.0f - alpha));
-            int cx = x - (int)lroundf((float)dx * alpha);
-            int cy = y - (int)lroundf((float)dy * alpha);
+            int px = x + (int)lroundf((float)dx * alpha);
+            int py = y + (int)lroundf((float)dy * alpha);
+            int cx = x - (int)lroundf((float)dx * (1.0f - alpha));
+            int cy = y - (int)lroundf((float)dy * (1.0f - alpha));
 
             if (px < 0) px = 0; else if (px >= width) px = width - 1;
             if (py < 0) py = 0; else if (py >= height) py = height - 1;

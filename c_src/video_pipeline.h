@@ -9,7 +9,9 @@
 /* Checks if ffmpeg binary and libSDL2-2.0.so.0 are available for native window pipeline */
 bool sx_video_pipeline_available(char *out_reason, size_t reason_size);
 
-/* Runs native H264/H265 -> FFmpeg RGBA -> XeSS/DG2 Upscale + FG -> SDL2 window + Keymapper loop */
+#define SX_PIPELINE_RETRY_NO_OPTS 42
+
+/* Runs native H264/H265/AV1 -> FFmpeg NV12 -> DG2 Upscale + FG -> SDL2 window + Keymapper loop */
 int sx_video_pipeline_run(ScrcpySession *sess, XessContext *xess,
                           KeymapState *km, const LauncherConfig *cfg);
 

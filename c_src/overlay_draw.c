@@ -107,10 +107,18 @@ static void draw_text(const SxOverlayDrawApi *api, void *ren,
         if (rows) {
             for (int ry = 0; ry < 7; ry++) {
                 uint8_t bits = rows[ry];
-                for (int rx = 0; rx < 5; rx++) {
+                int rx = 0;
+                while (rx < 5) {
                     if (bits & (1u << (4 - rx))) {
-                        SxSdlRect px = {cx + rx * scale, y + ry * scale, scale, scale};
+                        int run = 1;
+                        while (rx + run < 5 && (bits & (1u << (4 - (rx + run))))) {
+                            run++;
+                        }
+                        SxSdlRect px = {cx + rx * scale, y + ry * scale, run * scale, scale};
                         api->RenderFillRect(ren, &px);
+                        rx += run;
+                    } else {
+                        rx++;
                     }
                 }
             }
@@ -201,6 +209,7 @@ void sx_overlay_init(SxOverlayState *st) {
     st->selected_idx = -1;
     st->drag_idx = -1;
     st->last_click_idx = -1;
+    st->show_fps = true;
 }
 
 SxToolbarBtn sx_overlay_hit_toolbar(int mx, int my, int cw, int ch) {
@@ -304,6 +313,48 @@ void sx_overlay_render(const SxOverlayDrawApi *api, void *ren,
         const char *wmsg = "XIAOMI BLOQUEO TOQUE: ACTIVA DEPURACION USB (AJUSTES DE SEGURIDAD)";
         int wtw = text_width_px(wmsg, 1);
         draw_text(api, ren, (cw > wtw) ? (cw - wtw) / 2 : 6, ch - 15, wmsg, 1, 255, 235, 230, 255);
+    }
+
+    /* Live in-window FPS HUD badge (always visible when show_fps is enabled, even if keymap overlay is hidden) */
+    if (st->show_fps && cw >= 180) {
+        char line1[32];
+        char line2[40];
+        int shown_i = (int)(st->fps_shown + 0.5f);
+        int real_i = (int)(st->fps_real + 0.5f);
+        int fg_i = (st->fps_fg_eff >= 1) ? st->fps_fg_eff : 1;
+        snprintf(line1, sizeof(line1), "%d FPS", shown_i);
+        if (st->fps_turbo) {
+            snprintf(line2, sizeof(line2), "REAL %d | %dX TURBO", real_i, fg_i);
+        } else if (fg_i >= 2) {
+            snprintf(line2, sizeof(line2), "REAL %d | %dX FG", real_i, fg_i);
+        } else {
+            snprintf(line2, sizeof(line2), "REAL %d | 1X NAT", real_i);
+        }
+        int w1 = text_width_px(line1, 2);
+        int w2 = text_width_px(line2, 1);
+        int bw = ((w1 > w2) ? w1 : w2) + 16;
+        int bh = 32;
+        int bx = cw - bw - 8;
+        int by = st->edit_mode ? (SX_TB_HEIGHT + 26) : 26;
+
+        uint8_t ar = 115, ag = 210, ab = 255;
+        if (st->fps_real < 15.0f && st->fps_shown < 20.0f) {
+            ar = 255; ag = 110; ab = 100;
+        } else if (st->fps_turbo) {
+            ar = 255; ag = 205; ab = 75;
+        } else if (fg_i >= 2 && st->fps_shown >= st->fps_real * 1.45f) {
+            ar = 90; ag = 255; ab = 140;
+        }
+
+        SxSdlRect fbg = {bx, by, bw, bh};
+        api->SetRenderDrawColor(ren, 8, 12, 18, 210);
+        api->RenderFillRect(ren, &fbg);
+        if (api->RenderDrawRect) {
+            api->SetRenderDrawColor(ren, ar, ag, ab, 220);
+            api->RenderDrawRect(ren, &fbg);
+        }
+        draw_text(api, ren, bx + 8, by + 5, line1, 2, ar, ag, ab, 255);
+        draw_text(api, ren, bx + 8, by + 22, line2, 1, 220, 232, 244, 245);
     }
 
     if (!st->show_overlay && !st->edit_mode && !st->waiting_for_key) {

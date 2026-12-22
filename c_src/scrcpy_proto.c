@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/ip.h>
 #include <netinet/tcp.h>
 #include <signal.h>
 #include <stdio.h>
@@ -213,8 +214,6 @@ bool sx_scrcpy_test_adb_touch(const char *adb_bin, const char *serial, char *out
 bool sx_scrcpy_send_touch(ScrcpySession *sess, uint8_t action, uint64_t pointer_id,
                           int32_t x, int32_t y, uint16_t pressure) {
     if (!sess) return false;
-    sx_scrcpy_drain_control_in(sess);
-    sx_scrcpy_drain_server_logs(sess);
 
     int32_t max_x = (sess->screen_w > 0) ? ((int32_t)sess->screen_w - 1) : 1079;
     int32_t max_y = (sess->screen_h > 0) ? ((int32_t)sess->screen_h - 1) : 2399;
@@ -246,6 +245,8 @@ bool sx_scrcpy_send_touch(ScrcpySession *sess, uint8_t action, uint64_t pointer_
             }
             return true;
         }
+        sx_scrcpy_drain_control_in(sess);
+        sx_scrcpy_drain_server_logs(sess);
         fprintf(stderr, "[Touch error] Socket de control scrcpy fallo (%s).\n", strerror(errno));
         fflush(stderr);
         if (sess->control_mode == 1) return false;
@@ -266,8 +267,6 @@ bool sx_scrcpy_send_touch(ScrcpySession *sess, uint8_t action, uint64_t pointer_
 
 bool sx_scrcpy_send_keycode(ScrcpySession *sess, uint8_t action, int32_t keycode) {
     if (!sess) return false;
-    sx_scrcpy_drain_control_in(sess);
-    sx_scrcpy_drain_server_logs(sess);
 
     bool try_scrcpy = (sess->control_mode != 2) && (sess->control_fd >= 0) && !sess->scrcpy_inject_denied;
     if (try_scrcpy) {
@@ -276,6 +275,8 @@ bool sx_scrcpy_send_keycode(ScrcpySession *sess, uint8_t action, int32_t keycode
         if (len == 14 && send_all(sess->control_fd, pkt, len)) {
             return true;
         }
+        sx_scrcpy_drain_control_in(sess);
+        sx_scrcpy_drain_server_logs(sess);
         if (sess->control_mode == 1) return false;
     }
     if ((sess->control_mode == 2 || sess->control_mode == 0) && action == AKEY_EVENT_ACTION_DOWN) {
@@ -396,8 +397,24 @@ static int connect_local_port_with_server(int port, ScrcpySession *sess) {
     return -1;
 }
 
-bool sx_scrcpy_start_native_session(ScrcpySession *sess, const PathProbeResult *probe,
-                                    const LauncherConfig *cfg) {
+static void configure_low_latency_socket(int fd, bool is_control) {
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef IPTOS_LOWDELAY
+    int tos = IPTOS_LOWDELAY;
+    setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
+#endif
+    if (is_control) {
+        int snd = 65536;
+        setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &snd, sizeof(snd));
+    } else {
+        int rcv = 2 * 1024 * 1024;
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof(rcv));
+    }
+}
+
+static bool start_native_attempt(ScrcpySession *sess, const PathProbeResult *probe,
+                                 const LauncherConfig *cfg, bool use_low_latency_opts) {
     memset(sess, 0, sizeof(*sess));
     sess->video_fd = -1;
     sess->control_fd = -1;
@@ -407,22 +424,19 @@ bool sx_scrcpy_start_native_session(ScrcpySession *sess, const PathProbeResult *
     sess->control_mode = cfg ? cfg->control_mode : 0;
     sx_adb_pipe_init(&sess->adb_pipe);
 
-    if (!probe || !probe->has_scrcpy_server || !probe->adb_bin_path[0] || !cfg->device_serial[0]) {
-        fprintf(stderr, "[scrcpy] Faltan scrcpy-server, adb o serial del dispositivo.\n");
-        return false;
-    }
-
     sx_safe_strcpy(sess->adb_bin, sizeof(sess->adb_bin), probe->adb_bin_path);
     sx_safe_strcpy(sess->serial, sizeof(sess->serial), cfg->device_serial);
-    sess->scid = (uint32_t)(time(NULL) & 0x7fffffff);
+    sess->scid = (uint32_t)(time(NULL) & 0x7fffffff) ^ (use_low_latency_opts ? 0u : 0x1234u);
     sess->local_port = 27183 + (int)(sess->scid % 400);
 
-    /* 1. Push scrcpy-server */
-    char push_args[SX_MAX_PATH + 64];
-    snprintf(push_args, sizeof(push_args), "push \"%s\" /data/local/tmp/scrcpy-server.jar",
-             probe->scrcpy_server_path);
-    if (run_adb_cmd_logged(sess->adb_bin, sess->serial, push_args, true) != 0) {
-        return false;
+    /* 1. Push scrcpy-server (only on first attempt) */
+    if (use_low_latency_opts) {
+        char push_args[SX_MAX_PATH + 64];
+        snprintf(push_args, sizeof(push_args), "push \"%s\" /data/local/tmp/scrcpy-server.jar",
+                 probe->scrcpy_server_path);
+        if (run_adb_cmd_logged(sess->adb_bin, sess->serial, push_args, true) != 0) {
+            return false;
+        }
     }
 
     /* 2. Forward local TCP port to scrcpy abstract socket */
@@ -437,19 +451,25 @@ bool sx_scrcpy_start_native_session(ScrcpySession *sess, const PathProbeResult *
         return false;
     }
 
-    /* 3. Launch scrcpy-server via adb shell app_process (audio=false avoids 3rd socket deadlock) */
+    /* 3. Launch scrcpy-server with safe low-latency AOSP MediaCodec tuning */
     const char *ver = probe->scrcpy_version[0] ? probe->scrcpy_version : "3.3.3";
-    char server_cmd[640];
+    const char *codec = cfg->video_codec[0] ? cfg->video_codec : "h264";
+    const char *codec_opts = use_low_latency_opts
+        ? " video_codec_options=priority:int=0,i-frame-interval:int=5"
+        : "";
+    sess->used_codec_opts = use_low_latency_opts;
+    char server_cmd[768];
     snprintf(server_cmd, sizeof(server_cmd),
              "CLASSPATH=/data/local/tmp/scrcpy-server.jar app_process / com.genymobile.scrcpy.Server %s "
              "scid=%08x log_level=info video=true audio=false control=true "
-             "tunnel_forward=true max_size=%d max_fps=%d video_bit_rate=%d video_codec=%s%s",
+             "tunnel_forward=true max_size=%d max_fps=%d video_bit_rate=%d video_codec=%s%s%s",
              ver,
              sess->scid,
              cfg->max_size > 0 ? cfg->max_size : 1920,
              cfg->max_fps > 0 ? cfg->max_fps : 60,
              (cfg->bit_rate_mbps > 0 ? cfg->bit_rate_mbps : 16) * 1000000,
-             cfg->video_codec[0] ? cfg->video_codec : "h264",
+             codec,
+             codec_opts,
              cfg->stay_awake ? " stay_awake=true" : "");
 
     int log_pipe[2] = {-1, -1};
@@ -480,8 +500,8 @@ bool sx_scrcpy_start_native_session(ScrcpySession *sess, const PathProbeResult *
     /* 4. Retry connecting video socket until Android scrcpy-server binds and sends dummy 0x00 byte */
     sess->video_fd = connect_video_wait_dummy(sess->local_port, sess);
     if (sess->video_fd < 0) {
-        fprintf(stderr, "[scrcpy] Timeout/error esperando handshake dummy de video (version=%s, puerto=%d).\n",
-                ver, sess->local_port);
+        fprintf(stderr, "[scrcpy] Timeout/error esperando handshake dummy de video (codec=%s, opts=%s, version=%s).\n",
+                codec, use_low_latency_opts ? "low-latency" : "default", ver);
         sx_scrcpy_stop_session(sess);
         return false;
     }
@@ -492,11 +512,8 @@ bool sx_scrcpy_start_native_session(ScrcpySession *sess, const PathProbeResult *
         sx_scrcpy_stop_session(sess);
         return false;
     }
-    {
-        int one = 1;
-        setsockopt(sess->video_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-        setsockopt(sess->control_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    }
+    configure_low_latency_socket(sess->video_fd, false);
+    configure_low_latency_socket(sess->control_fd, true);
 
     /* 5. Read 64B device name + 4B codec + 4B width + 4B height */
     uint8_t hdr[76];
@@ -515,6 +532,10 @@ bool sx_scrcpy_start_native_session(ScrcpySession *sess, const PathProbeResult *
     if (sess->screen_w == 0) sess->screen_w = 1080;
     if (sess->screen_h == 0) sess->screen_h = 2400;
     sess->active = true;
+    printf("[scrcpy] Conectado codec=%s (%dx%d) | baja latencia=%s\n",
+           codec, (int)sess->screen_w, (int)sess->screen_h,
+           use_low_latency_opts ? "ACTIVA (priority=0,i-frame=1)" : "estandar");
+    fflush(stdout);
     if (sess->control_mode == 2) {
         if (sx_adb_pipe_start(&sess->adb_pipe, sess->adb_bin, sess->serial)) {
             printf("[Control] Modo ADB persistente activo para %s.\n", sess->serial);
@@ -525,6 +546,27 @@ bool sx_scrcpy_start_native_session(ScrcpySession *sess, const PathProbeResult *
     }
     sx_scrcpy_drain_server_logs(sess);
     return true;
+}
+
+bool sx_scrcpy_start_native_session_ex(ScrcpySession *sess, const PathProbeResult *probe,
+                                       const LauncherConfig *cfg, bool allow_codec_opts) {
+    if (!probe || !probe->has_scrcpy_server || !probe->adb_bin_path[0] || !cfg->device_serial[0]) {
+        fprintf(stderr, "[scrcpy] Faltan scrcpy-server, adb o serial del dispositivo.\n");
+        return false;
+    }
+    if (allow_codec_opts) {
+        if (start_native_attempt(sess, probe, cfg, true)) {
+            return true;
+        }
+        fprintf(stderr, "[scrcpy] Reintentando sin video_codec_options por compatibilidad del encoder...\n");
+        fflush(stderr);
+    }
+    return start_native_attempt(sess, probe, cfg, false);
+}
+
+bool sx_scrcpy_start_native_session(ScrcpySession *sess, const PathProbeResult *probe,
+                                    const LauncherConfig *cfg) {
+    return sx_scrcpy_start_native_session_ex(sess, probe, cfg, true);
 }
 
 bool sx_scrcpy_launch_binary(ScrcpySession *sess, const PathProbeResult *probe,
